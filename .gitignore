@@ -1,0 +1,18 @@
+# Local state & secrets (never commit!)
+.fleet/
+fleet.json
+*.key
+*.pem
+*_ed25519*
+known_hosts*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# OS / editors
+.DS_Store
+*.swp
+*.swo

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fleet Mesh"
+  short_description: "Manage, execute across, and scale a full-mesh WireGuard + SSH server fleet."
+  default_prompt: "Check fleet mesh status and run tasks across the connected servers."

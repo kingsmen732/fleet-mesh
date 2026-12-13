@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""
+fleet-mcp — Zero-dependency MCP stdio server exposing the scalable WireGuard + SSH
+fleet mesh to Claude Code, Codex, Gemini CLI, and Antigravity.
+
+Speaks standard MCP JSON-RPC 2.0 over stdio (supports both newline-delimited JSON
+and LSP-style Content-Length framing for broad client compatibility).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+SERVER_INFO = {"name": "fleet-mesh", "version": "1.0.0"}
+
+
+def resolve_fleet_bin() -> str:
+    env_bin = os.environ.get("FLEET_BIN")
+    if env_bin:
+        return env_bin
+    sibling = Path(__file__).resolve().parent / "fleet"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    found = shutil.which("fleet")
+    if found:
+        return found
+    return str(Path.home() / ".local" / "bin" / "fleet")
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "fleet_list",
+        "description": "List all servers in the WireGuard + SSH fleet mesh with mesh IPs, public IPs, aliases, tags, and hardware specs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tag": {"type": "string", "description": "Optional tag filter (e.g. 'build', 'gpu', 'worker')"},
+                "role": {"type": "string", "enum": ["controller", "worker"], "description": "Optional role filter"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_status",
+        "description": "Run a parallel live health check across fleet nodes (mesh ping ms, WireGuard peers, CPU load, free RAM/disk, Docker count, tmux sessions).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "targets": {"type": "string", "description": "Target selector: 'all', 'workers', 'controller', '@tag', or comma-separated node names/aliases (default: 'all')"},
+                "tag": {"type": "string", "description": "Optional tag filter"},
+                "timeout": {"type": "integer", "description": "Per-node timeout in seconds (default: 10)"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_pick",
+        "description": "Pick the least-loaded healthy server(s) in the fleet based on live CPU, free RAM, free disk, and active Docker containers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tag": {"type": "string", "description": "Optional tag filter"},
+                "role": {"type": "string", "description": "Role filter (default: 'worker'; pass '' for any role)"},
+                "min_ram_gb": {"type": "number", "description": "Minimum available RAM in GiB (default: 2.0)"},
+                "min_disk_gb": {"type": "number", "description": "Minimum free disk space in GiB (default: 10.0)"},
+                "exclude": {"type": "string", "description": "Comma-separated node names/aliases to exclude"},
+                "count": {"type": "integer", "description": "Number of top nodes to return (default: 1)"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_exec",
+        "description": "Execute a shell command over the encrypted WireGuard mesh on one node, comma-separated nodes, '@tag', 'workers', or 'all' (parallel by default).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Node name/alias (e.g. 'worker-1'), comma list ('worker-1,worker-2'), 'all', 'workers', 'controller', or '@tag'"},
+                "command": {"type": "string", "description": "Shell command to execute remotely"},
+                "parallel": {"type": "boolean", "description": "Run in parallel across multiple targets (default: true)"},
+                "timeout": {"type": "integer", "description": "Command timeout in seconds (default: 120)"},
+            },
+            "required": ["target", "command"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_copy",
+        "description": "Parallel rsync a local file or directory to one or many mesh nodes over encrypted WireGuard.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "src": {"type": "string", "description": "Local file or directory path"},
+                "dest": {"type": "string", "description": "Destination in '<target>:<remote_path>' format (e.g. 'worker-1:/tmp/' or 'workers:/tmp/job/')"},
+                "delete": {"type": "boolean", "description": "Pass --delete to rsync (default: false)"},
+                "exclude": {"type": "array", "items": {"type": "string"}, "description": "Optional rsync exclude patterns"},
+                "timeout": {"type": "integer", "description": "Timeout in seconds (default: 300)"},
+            },
+            "required": ["src", "dest"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_add",
+        "description": "Onboard a new server into the full N×N WireGuard + SSH mesh in one step (installs WireGuard, assigns next mesh IP, distributes keys/configs to all peers).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Short canonical name (e.g. 'worker-4', 'gpu-1')"},
+                "target": {"type": "string", "description": "SSH target '[user@]host[:port]' (e.g. 'ubuntu@203.0.113.10:22')"},
+                "alias": {"type": "string", "description": "Optional comma-separated extra aliases"},
+                "tags": {"type": "string", "description": "Optional comma-separated tags (default: 'worker')"},
+                "role": {"type": "string", "enum": ["worker", "controller"], "description": "Node role (default: 'worker')"},
+                "key": {"type": "string", "description": "Optional bootstrap SSH private key path"},
+            },
+            "required": ["name", "target"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_sync",
+        "description": "Converge WireGuard full-mesh configs (zero-downtime live reload), /etc/hosts, SSH config.d, known_hosts, fleet CLI, and cross-agent skills across all nodes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nodes": {"type": "string", "description": "Optional subset of nodes to sync (default: all)"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_doctor",
+        "description": "Run a full N×N connectivity check from every node to every other node (WireGuard ICMP ping + passwordless SSH).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def run_fleet(argv: list[str], timeout: int = 180) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [resolve_fleet_bin(), *argv],
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"fleet {' '.join(argv)} timed out after {timeout}s"
+    except Exception as exc:
+        return False, f"failed to launch fleet: {exc}"
+
+    out = proc.stdout.strip()
+    err = proc.stderr.strip()
+    if proc.returncode == 0:
+        return True, out or err or "OK"
+    combined = "\n".join(x for x in [out, err] if x)
+    return False, combined or f"fleet exited with code {proc.returncode}"
+
+
+def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+    if name == "fleet_list":
+        cmd = ["list", "--json"]
+        if args.get("tag"):
+            cmd += ["--tag", str(args["tag"])]
+        if args.get("role"):
+            cmd += ["--role", str(args["role"])]
+        return run_fleet(cmd, timeout=30)
+
+    if name == "fleet_status":
+        cmd = ["status", str(args.get("targets") or "all"), "--json"]
+        if args.get("tag"):
+            cmd += ["--tag", str(args["tag"])]
+        if args.get("timeout"):
+            cmd += ["--timeout", str(int(args["timeout"]))]
+        return run_fleet(cmd, timeout=max(30, int(args.get("timeout") or 10) + 15))
+
+    if name == "fleet_pick":
+        cmd = ["pick", "--json"]
+        if args.get("tag"):
+            cmd += ["--tag", str(args["tag"])]
+        if "role" in args and args["role"] is not None:
+            cmd += ["--role", str(args["role"])]
+        if args.get("min_ram_gb") is not None:
+            cmd += ["--min-ram-gb", str(args["min_ram_gb"])]
+        if args.get("min_disk_gb") is not None:
+            cmd += ["--min-disk-gb", str(args["min_disk_gb"])]
+        if args.get("exclude"):
+            cmd += ["--exclude", str(args["exclude"])]
+        if args.get("count") is not None:
+            cmd += ["-n", str(int(args["count"]))]
+        return run_fleet(cmd, timeout=30)
+
+    if name == "fleet_exec":
+        timeout = int(args.get("timeout") or 120)
+        cmd = ["exec", str(args["target"]), "--json", "--timeout", str(timeout)]
+        if args.get("parallel") is False:
+            cmd.append("--serial")
+        cmd += ["--", str(args["command"])]
+        return run_fleet(cmd, timeout=timeout + 20)
+
+    if name == "fleet_copy":
+        timeout = int(args.get("timeout") or 300)
+        cmd = ["copy", str(args["src"]), str(args["dest"]), "--json", "--timeout", str(timeout)]
+        if args.get("delete"):
+            cmd.append("--delete")
+        for pat in args.get("exclude") or []:
+            cmd += ["--exclude", str(pat)]
+        return run_fleet(cmd, timeout=timeout + 20)
+
+    if name == "fleet_add":
+        cmd = ["add", str(args["name"]), str(args["target"]), "--json"]
+        if args.get("alias"):
+            cmd += ["--alias", str(args["alias"])]
+        if args.get("tags"):
+            cmd += ["--tags", str(args["tags"])]
+        if args.get("role"):
+            cmd += ["--role", str(args["role"])]
+        if args.get("key"):
+            cmd += ["--key", str(args["key"])]
+        return run_fleet(cmd, timeout=240)
+
+    if name == "fleet_sync":
+        cmd = ["sync", "--json"]
+        if args.get("nodes"):
+            cmd += ["--nodes", str(args["nodes"])]
+        return run_fleet(cmd, timeout=180)
+
+    if name == "fleet_doctor":
+        return run_fleet(["doctor", "--json"], timeout=90)
+
+    return False, f"Unknown tool: {name}"
+
+
+class StdioTransport:
+    def __init__(self) -> None:
+        self.use_content_length = False
+
+    def read_message(self) -> dict[str, Any] | None:
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                return None
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.lower().startswith(b"content-length:"):
+                self.use_content_length = True
+                length = int(stripped.split(b":", 1)[1].strip())
+                while True:
+                    hdr = sys.stdin.buffer.readline()
+                    if not hdr or hdr in (b"\r\n", b"\n"):
+                        break
+                body = sys.stdin.buffer.read(length)
+                return json.loads(body.decode("utf-8"))
+            return json.loads(stripped.decode("utf-8"))
+
+    def write_message(self, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if self.use_content_length:
+            header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+            sys.stdout.buffer.write(header + raw)
+        else:
+            sys.stdout.buffer.write(raw + b"\n")
+        sys.stdout.buffer.flush()
+
+
+def main() -> None:
+    transport = StdioTransport()
+    while True:
+        try:
+            msg = transport.read_message()
+        except Exception as exc:
+            transport.write_message({
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            })
+            continue
+        if msg is None:
+            break
+
+        req_id = msg.get("id")
+        method = msg.get("method", "")
+        params = msg.get("params") or {}
+
+        if req_id is None and method.startswith("notifications/"):
+            continue
+
+        if method == "initialize":
+            proto = params.get("protocolVersion") or "2024-11-05"
+            transport.write_message({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": SERVER_INFO,
+                },
+            })
+        elif method == "ping":
+            transport.write_message({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif method == "tools/list":
+            transport.write_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            tool_name = params.get("name", "")
+            tool_args = params.get("arguments") or {}
+            ok, text = call_tool(tool_name, tool_args)
+            transport.write_message({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": not ok,
+                },
+            })
+        elif req_id is not None:
+            transport.write_message({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            })
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "mesh": {
+    "interface": "wg-fleet",
+    "subnet": "10.77.0.0/16",
+    "domain": "fleet",
+    "wg_port": 51820,
+    "ssh_key_path": "~/.fleet/keys/fleet_ed25519"
+  },
+  "controller": "controller",
+  "nodes": [
+    {
+      "name": "controller",
+      "hostname": "ctrl-01",
+      "aliases": [
+        "ctrl-01"
+      ],
+      "public_ip": "203.0.113.10",
+      "ssh_user": "ubuntu",
+      "ssh_port": 22,
+      "mesh_ip": "10.77.0.1",
+      "wg_port": 51820,
+      "wg_pubkey": "EXAMPLE_PUBLIC_KEY_CONTROLLER_REPLACE_VIA_FLEET_INIT=",
+      "role": "controller",
+      "tags": [
+        "controller"
+      ],
+      "bootstrap_key": "~/.fleet/keys/fleet_ed25519",
+      "specs": {
+        "cpus": 4,
+        "ram_gb": 8.0,
+        "disk_gb": 80,
+        "arch": "x86_64",
+        "os": "Ubuntu 24.04 LTS"
+      }
+    },
+    {
+      "name": "worker-1",
+      "hostname": "build-eu-1",
+      "aliases": [
+        "build-eu-1"
+      ],
+      "public_ip": "203.0.113.11",
+      "ssh_user": "ubuntu",
+      "ssh_port": 22,
+      "mesh_ip": "10.77.0.2",
+      "wg_port": 51820,
+      "wg_pubkey": "EXAMPLE_PUBLIC_KEY_WORKER_1_REPLACE_VIA_FLEET_ADD=",
+      "role": "worker",
+      "tags": [
+        "worker",
+        "build"
+      ],
+      "bootstrap_key": "~/.ssh/id_ed25519",
+      "specs": {
+        "cpus": 16,
+        "ram_gb": 32.0,
+        "disk_gb": 600,
+        "arch": "x86_64",
+        "os": "Ubuntu 24.04 LTS"
+      }
+    },
+    {
+      "name": "worker-2",
+      "hostname": "gpu-us-1",
+      "aliases": [
+        "gpu-us-1"
+      ],
+      "public_ip": "198.51.100.22",
+      "ssh_user": "ubuntu",
+      "ssh_port": 2222,
+      "mesh_ip": "10.77.0.3",
+      "wg_port": 51820,
+      "wg_pubkey": "EXAMPLE_PUBLIC_KEY_WORKER_2_REPLACE_VIA_FLEET_ADD=",
+      "role": "worker",
+      "tags": [
+        "worker",
+        "gpu"
+      ],
+      "bootstrap_key": "~/.ssh/id_ed25519",
+      "specs": {
+        "cpus": 32,
+        "ram_gb": 128.0,
+        "disk_gb": 1000,
+        "arch": "x86_64",
+        "os": "Ubuntu 24.04 LTS"
+      }
+    }
+  ]
+}
