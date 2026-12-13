@@ -218,11 +218,12 @@ Control what any AI agent is allowed to run via environment variables in your MC
 
 ## Security Model
 
-1. **Zero shared private keys:** Every server generates its own `/etc/wireguard/wg-fleet.key` (`0600`) and `~/.fleet/keys/node_ed25519` (`0600`) on-host. Private keys never cross the network and never appear in `fleet.json`.
-2. **Offline OpenSSH User CA:** `~/.fleet/ca/fleet_ca` (`0600`) stays exclusively on the controller and issues short-lived (`+30d` default) principal-scoped certificates trusted via a managed block in `~/.ssh/authorized_keys`.
+1. **Zero shared private keys:** Every server generates its own `/etc/wireguard/wg-fleet.key` (`0600`) and `~/.fleet/keys/node_ed25519` (`0600`) on-host. Private keys never cross the network and never appear in `fleet.json`. All secret files are written atomically via `os.open(..., 0o600)` + `os.replace()` (zero TOCTOU permission window).
+2. **Offline, source-IP-locked OpenSSH User CA:** `~/.fleet/ca/fleet_ca` (`0600`) stays exclusively on the controller and issues least-privilege (`-O clear -O permit-pty`), short-lived (`+30d` default) certificates trusted via `cert-authority,from="<mesh_subnet>,<controller_ip>",principals="<user>"` — stolen worker certificates are rejected from any unauthorized IP on the internet.
 3. **Post-quantum WireGuard PSKs:** Every unordered node pair `(A, B)` receives a unique 256-bit `PresharedKey`; node `C` never sees the PSK for `(A, B)`.
-4. **Instant key rotation & revocation:** `fleet rotate-keys --all` or `fleet remove <node> --rotate-ca` rotates credentials across all surviving peers without dropping tunnels.
-5. **Non-destructive host edits:** Only delimited `# BEGIN FLEET-*` … `# END FLEET-*` blocks are managed in `/etc/hosts` and `~/.ssh/authorized_keys`.
+4. **Fail-closed MCP guardrails & injection defense:** Strict allowlist validation on all node names, aliases, usernames, interfaces, IPs, WireGuard keys, TTLs, and job IDs blocks config/command/path-traversal injection; unknown `FLEET_MCP_POLICY` values fail closed; `safe` policy blocks destructive commands and key/auth exfiltration; MCP frames are hard-capped at `2 MiB`.
+5. **Instant key rotation & revocation:** `fleet rotate-keys --all` or `fleet remove <node> --rotate-ca` rotates credentials across all surviving peers without dropping tunnels.
+6. **Non-destructive host edits:** Only delimited `# BEGIN FLEET-*` … `# END FLEET-*` blocks are managed in `/etc/hosts` and `~/.ssh/authorized_keys`.
 
 ---
 

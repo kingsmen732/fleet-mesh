@@ -41,7 +41,7 @@ import threading
 import time
 from typing import Any
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 HOME = Path.home()
 FLEET_DIR = Path(os.environ.get("FLEET_DIR", str(HOME / ".fleet"))).expanduser()
@@ -78,6 +78,104 @@ CA_AUTH_END = "# END FLEET-CA"
 def die(msg: str, code: int = 1) -> None:
     print(f"fleet: error: {msg}", file=sys.stderr)
     sys.exit(code)
+
+
+def write_secret_atomic(path: Path, content: str, mode: int = 0o600) -> None:
+    """Write sensitive file atomically with strict mode from creation (zero TOCTOU permission window)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def validate_identifier(val: str, label: str = "identifier", *, max_len: int = 63) -> str:
+    s = str(val).strip()
+    if not s or len(s) > max_len or ".." in s or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", s):
+        raise ValueError(f"Invalid {label}: {val!r} (allowed: [A-Za-z0-9._-], no '..', max {max_len} chars)")
+    return s
+
+
+def validate_iface(val: str) -> str:
+    s = str(val).strip()
+    if not re.match(r"^[a-zA-Z0-9_-]{1,15}$", s):
+        raise ValueError(f"Invalid WireGuard interface name: {val!r} (max 15 chars, [a-zA-Z0-9_-])")
+    return s
+
+
+def validate_ssh_user(val: str) -> str:
+    s = str(val).strip()
+    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9._-]{0,31}$", s):
+        raise ValueError(f"Invalid SSH username: {val!r}")
+    return s
+
+
+def validate_port(val: int | str, label: str = "port") -> int:
+    p = int(val)
+    if not (1 <= p <= 65535):
+        raise ValueError(f"Invalid {label}: {val!r} (must be 1..65535)")
+    return p
+
+
+def validate_ip_addr(val: str, label: str = "IP address", *, allow_empty: bool = False) -> str:
+    s = str(val).strip()
+    if not s and allow_empty:
+        return ""
+    ipaddress.ip_address(s)
+    return s
+
+
+def validate_wg_key(val: str, label: str = "WireGuard key", *, allow_placeholder: bool = False) -> str:
+    s = str(val).strip()
+    if allow_placeholder and (s == "__WG_PRIVATE_KEY__" or (s.startswith("<") and s.endswith(">") and "\n" not in s and "\r" not in s)):
+        return s
+    if not re.match(r"^[A-Za-z0-9+/=_-]{16,64}$", s) or "\n" in s or "\r" in s:
+        raise ValueError(f"Invalid {label}: {val!r}")
+    return s
+
+
+def validate_ttl(val: str) -> str:
+    s = str(val).strip()
+    if not re.match(r"^[1-9][0-9]{0,4}[smhdw]$", s):
+        raise ValueError(f"Invalid certificate TTL: {val!r} (expected e.g. 12h, 7d, 30d)")
+    return s
+
+
+def validate_job_id(val: str) -> str:
+    return validate_identifier(val, "job_id", max_len=96)
+
+
+def validate_safe_path_arg(val: str, label: str = "path") -> str:
+    if not val or "\x00" in val or "\n" in val or "\r" in val:
+        raise ValueError(f"Invalid {label}: contains control characters")
+    return val
+
+
+def ca_from_sources(cfg: dict[str, Any]) -> str:
+    """Compute strict `from=` CIDR/IP allowlist for OpenSSH CA authorized_keys (mesh subnet + controller public IP)."""
+    subnet = str(ipaddress.ip_network(cfg["mesh"]["subnet"]))
+    sources = [subnet]
+    ctrl_name = cfg.get("controller")
+    for n in cfg.get("nodes", []):
+        if n.get("role") == "controller" or n["name"] == ctrl_name:
+            pub = n.get("public_ip", "").strip()
+            if pub and not n.get("nat"):
+                try:
+                    ipaddress.ip_address(pub)
+                    if pub not in sources:
+                        sources.append(pub)
+                except ValueError:
+                    pass
+    return ",".join(sources)
 
 
 def run_local(
@@ -154,8 +252,7 @@ def next_ca_serial() -> int:
         except ValueError:
             cur = 0
     nxt = cur + 1
-    CA_SERIAL.write_text(f"{nxt}\n")
-    os.chmod(CA_SERIAL, 0o600)
+    write_secret_atomic(CA_SERIAL, f"{nxt}\n", mode=0o600)
     return nxt
 
 
@@ -197,15 +294,22 @@ def sign_node_certificate(
     *,
     ttl: str = DEFAULT_CERT_TTL,
     ca_key_path: Path | None = None,
+    permit_port_forwarding: bool = False,
 ) -> dict[str, Any]:
-    """Sign a node's SSH public key with the controller's OpenSSH User CA."""
+    """Sign a node's SSH public key with the controller's OpenSSH User CA (least-privilege extensions)."""
+    node_name = validate_identifier(node_name, "node name")
+    ttl = validate_ttl(ttl)
     ca_path = ca_key_path or CA_KEY
     if not ca_path.exists():
         ensure_ca_key()
         ca_path = CA_KEY
     serial = next_ca_serial()
-    uniq_principals = sorted({p.strip() for p in principals if p and p.strip()}) or [DEFAULT_SSH_USER]
+    uniq_principals = sorted({validate_ssh_user(p) for p in principals if p and p.strip()}) or [validate_ssh_user(DEFAULT_SSH_USER)]
+    ext_args = ["-O", "clear", "-O", "permit-pty"]
+    if permit_port_forwarding:
+        ext_args.extend(["-O", "permit-port-forwarding"])
     with tempfile.TemporaryDirectory(prefix="fleet-sign-") as tmp:
+        os.chmod(tmp, 0o700)
         pub_f = Path(tmp) / "node.pub"
         cert_f = Path(tmp) / "node-cert.pub"
         pub_f.write_text(node_pubkey.strip() + "\n")
@@ -223,6 +327,7 @@ def sign_node_certificate(
                 f"-5m:+{ttl}",
                 "-z",
                 str(serial),
+                *ext_args,
                 str(pub_f),
             ],
             check=True,
@@ -235,6 +340,7 @@ def sign_node_certificate(
         "principals": uniq_principals,
         "valid_to": info.get("valid_to"),
         "days_left": info.get("days_left"),
+        "extensions": info.get("extensions", []),
     }
 
 
@@ -267,6 +373,19 @@ def inspect_certificate(cert_path: Path) -> dict[str, Any]:
     m = re.search(r"Signing CA:\s*\S+\s+(\S+)", out)
     if m:
         res["ca_fingerprint"] = m.group(1)
+    exts: list[str] = []
+    in_ext = False
+    for ln in out.splitlines():
+        if ln.strip().startswith("Extensions:"):
+            in_ext = True
+            continue
+        if in_ext:
+            if not ln.startswith(" " * 12) and not ln.startswith("\t\t"):
+                break
+            tok = ln.strip()
+            if tok and tok != "(none)":
+                exts.append(tok)
+    res["extensions"] = exts
     return res
 
 
@@ -291,10 +410,7 @@ def load_psks() -> dict[str, str]:
 
 def save_psks(psks: dict[str, str]) -> None:
     ensure_dirs()
-    tmp = PSKS_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(psks, indent=2, sort_keys=True) + "\n")
-    os.chmod(tmp, 0o600)
-    tmp.replace(PSKS_PATH)
+    write_secret_atomic(PSKS_PATH, json.dumps(psks, indent=2, sort_keys=True) + "\n", mode=0o600)
 
 
 def ensure_all_pair_psks(cfg: dict[str, Any], *, rotate: bool = False) -> dict[str, str]:
@@ -355,10 +471,7 @@ def load_config() -> dict[str, Any]:
 
 def save_config(cfg: dict[str, Any]) -> None:
     ensure_dirs()
-    tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-    os.chmod(tmp, 0o600)
-    tmp.replace(CONFIG_PATH)
+    write_secret_atomic(CONFIG_PATH, json.dumps(cfg, indent=2) + "\n", mode=0o600)
 
 
 def local_ips() -> set[str]:
@@ -644,17 +757,22 @@ def render_wg_config(
 ) -> str:
     subnet = ipaddress.ip_network(cfg.get("mesh", {}).get("subnet", DEFAULT_SUBNET))
     prefixlen = subnet.prefixlen
-    iface = cfg.get("mesh", {}).get("interface", DEFAULT_IFACE)
-    wg_port = int(self_node.get("wg_port", cfg.get("mesh", {}).get("wg_port", DEFAULT_WG_PORT)))
+    iface = validate_iface(cfg.get("mesh", {}).get("interface", DEFAULT_IFACE))
+    wg_port = validate_port(self_node.get("wg_port", cfg.get("mesh", {}).get("wg_port", DEFAULT_WG_PORT)), "wg_port")
+    self_ip = validate_ip_addr(self_node["mesh_ip"], "mesh_ip")
+    priv_val = validate_wg_key(private_key_placeholder, "PrivateKey", allow_placeholder=True)
+    topo = cfg["mesh"].get("topology", DEFAULT_TOPOLOGY)
+    if topo not in VALID_TOPOLOGIES:
+        raise ValueError(f"Invalid topology: {topo!r}")
     lines = [
-        f"# Managed by `fleet sync` (topology={cfg['mesh'].get('topology', DEFAULT_TOPOLOGY)})",
+        f"# Managed by `fleet sync` (topology={topo})",
         "[Interface]",
-        f"Address = {self_node['mesh_ip']}/{prefixlen}",
+        f"Address = {self_ip}/{prefixlen}",
     ]
     if not self_node.get("nat"):
         lines.append(f"ListenPort = {wg_port}")
     lines.extend([
-        f"PrivateKey = {private_key_placeholder}",
+        f"PrivateKey = {priv_val}",
         "MTU = 1420",
     ])
     if needs_relay_forwarding(cfg, self_node):
@@ -666,17 +784,23 @@ def render_wg_config(
 
     for entry in select_wg_peers(cfg, self_node):
         peer = entry["peer"]
-        p_port = int(peer.get("wg_port", cfg.get("mesh", {}).get("wg_port", DEFAULT_WG_PORT)))
+        p_name = validate_identifier(peer["name"], "peer name")
+        p_host = validate_identifier(peer.get("hostname") or p_name, "peer hostname")
+        p_key = validate_wg_key(peer["wg_pubkey"], "peer wg_pubkey")
+        p_port = validate_port(peer.get("wg_port", cfg.get("mesh", {}).get("wg_port", DEFAULT_WG_PORT)), "peer wg_port")
+        cidrs = [str(ipaddress.ip_network(c)) for c in entry["allowed_ips"]]
         lines.extend([
-            f"# {peer['name']} ({peer.get('hostname', '')})",
+            f"# {p_name} ({p_host})",
             "[Peer]",
-            f"PublicKey = {peer['wg_pubkey']}",
+            f"PublicKey = {p_key}",
         ])
         if peer_psks and peer["name"] in peer_psks:
-            lines.append(f"PresharedKey = {peer_psks[peer['name']]}")
-        lines.append(f"AllowedIPs = {', '.join(entry['allowed_ips'])}")
+            psk = validate_wg_key(peer_psks[peer["name"]], "PresharedKey")
+            lines.append(f"PresharedKey = {psk}")
+        lines.append(f"AllowedIPs = {', '.join(cidrs)}")
         if entry["include_endpoint"]:
-            lines.append(f"Endpoint = {peer['public_ip']}:{p_port}")
+            ep_ip = validate_ip_addr(peer["public_ip"], "peer public_ip")
+            lines.append(f"Endpoint = {ep_ip}:{p_port}")
         lines.extend([
             "PersistentKeepalive = 25",
             "",
@@ -685,24 +809,32 @@ def render_wg_config(
 
 
 def render_hosts_block(cfg: dict[str, Any]) -> str:
-    domain = cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN)
+    domain = validate_identifier(cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN), "domain")
     lines = [HOSTS_BEGIN]
     for n in cfg["nodes"]:
+        mesh_ip = validate_ip_addr(n["mesh_ip"], "mesh_ip")
+        n_name = validate_identifier(n["name"], "node name")
+        raw_cands = [n_name, f"{n_name}.{domain}"]
+        if n.get("hostname"):
+            raw_cands.append(validate_identifier(n["hostname"], "hostname"))
+        for a in n.get("aliases", []):
+            if str(a).strip():
+                raw_cands.append(validate_identifier(a, "alias"))
         names: list[str] = []
-        for cand in [n["name"], f"{n['name']}.{domain}", n.get("hostname", "")] + list(n.get("aliases", [])):
-            c = cand.strip()
+        for c in raw_cands:
             if c and c not in names:
                 names.append(c)
                 if "." not in c and f"{c}.{domain}" not in names:
                     names.append(f"{c}.{domain}")
-        lines.append(f"{n['mesh_ip']:<16} {' '.join(names)}")
+        lines.append(f"{mesh_ip:<16} {' '.join(names)}")
     lines.append(HOSTS_END)
     return "\n".join(lines) + "\n"
 
 
 def render_ssh_config(cfg: dict[str, Any], *, use_ca_cert: bool = True) -> str:
-    domain = cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN)
+    domain = validate_identifier(cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN), "domain")
     key_path = "~/.fleet/keys/node_ed25519" if use_ca_cert else cfg.get("mesh", {}).get("ssh_key_path", "~/.fleet/keys/fleet_ed25519")
+    validate_safe_path_arg(key_path, "ssh_key_path")
     cert_line = "    CertificateFile ~/.fleet/keys/node_ed25519-cert.pub" if use_ca_cert else ""
     lines = [
         "# Managed by `fleet sync` — do not edit manually.",
@@ -710,18 +842,25 @@ def render_ssh_config(cfg: dict[str, Any], *, use_ca_cert: bool = True) -> str:
         "",
     ]
     for n in cfg["nodes"]:
-        user = n.get("ssh_user", DEFAULT_SSH_USER)
-        port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
+        n_name = validate_identifier(n["name"], "node name")
+        mesh_ip = validate_ip_addr(n["mesh_ip"], "mesh_ip")
+        user = validate_ssh_user(n.get("ssh_user", DEFAULT_SSH_USER))
+        port = validate_port(n.get("ssh_port", DEFAULT_SSH_PORT), "ssh_port")
+        raw_cands = [n_name, f"{n_name}.{domain}"]
+        if n.get("hostname"):
+            raw_cands.append(validate_identifier(n["hostname"], "hostname"))
+        for a in n.get("aliases", []):
+            if str(a).strip():
+                raw_cands.append(validate_identifier(a, "alias"))
         patterns: list[str] = []
-        for cand in [n["name"], f"{n['name']}.{domain}", n.get("hostname", "")] + list(n.get("aliases", [])):
-            c = cand.strip()
+        for c in raw_cands:
             if c and c not in patterns:
                 patterns.append(c)
                 if "." not in c and f"{c}.{domain}" not in patterns:
                     patterns.append(f"{c}.{domain}")
         block = [
             f"Host {' '.join(patterns)}",
-            f"    HostName {n['mesh_ip']}",
+            f"    HostName {mesh_ip}",
             f"    Port {port}",
             f"    User {user}",
             f"    IdentityFile {key_path}",
@@ -741,9 +880,10 @@ def render_ssh_config(cfg: dict[str, Any], *, use_ca_cert: bool = True) -> str:
         ])
         lines.extend(block)
         if n.get("public_ip") and not n.get("nat"):
+            pub_ip = validate_ip_addr(n["public_ip"], "public_ip")
             pub_block = [
-                f"Host {n['name']}-pub",
-                f"    HostName {n['public_ip']}",
+                f"Host {n_name}-pub",
+                f"    HostName {pub_ip}",
                 f"    Port {port}",
                 f"    User {user}",
                 f"    IdentityFile {key_path}",
@@ -1167,13 +1307,14 @@ def sync_single_node(
     skill_yaml_src: str | None,
     via: str = "public",
 ) -> tuple[str, bool, str]:
-    iface = cfg.get("mesh", {}).get("interface", DEFAULT_IFACE)
+    iface = validate_iface(cfg.get("mesh", {}).get("interface", DEFAULT_IFACE))
     wg_conf_tpl = render_wg_config(cfg, node, peer_psks=peer_psks)
     payload = {
         "iface": iface,
-        "mesh_ip": node["mesh_ip"],
+        "mesh_ip": validate_ip_addr(node["mesh_ip"], "mesh_ip"),
         "subnet_prefix": ipaddress.ip_network(cfg["mesh"]["subnet"]).prefixlen,
-        "ssh_user": node.get("ssh_user", DEFAULT_SSH_USER),
+        "ssh_user": validate_ssh_user(node.get("ssh_user", DEFAULT_SSH_USER)),
+        "ca_from": ca_from_sources(cfg),
         "relay_fwd": needs_relay_forwarding(cfg, node),
         "hosts_block": hosts_block,
         "ssh_conf": ssh_conf,
@@ -1188,12 +1329,21 @@ def sync_single_node(
         "skill_yaml": skill_yaml_src,
     }
     remote_py = r"""
-import json, os, pathlib, re, subprocess, sys
+import json, os, pathlib, re, secrets, subprocess, sys
+
+def write_atomic(path, content, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
 
 data = json.load(sys.stdin)
 home = pathlib.Path.home()
 
-# 1. Directories, CA trust in authorized_keys, and node's short-lived SSH cert (CA privkey NEVER copied!)
+# 1. Directories, source-IP-locked CA trust in authorized_keys, and node's short-lived SSH cert (CA privkey NEVER copied!)
 ssh_dir = home / ".ssh"
 conf_d = ssh_dir / "config.d"
 fleet_dir = home / ".fleet"
@@ -1204,31 +1354,29 @@ for d, mode in [(ssh_dir, 0o700), (conf_d, 0o700), (fleet_dir, 0o700), (keys_dir
     os.chmod(d, mode)
 
 if data.get("node_cert"):
-    cert_p = keys_dir / "node_ed25519-cert.pub"
-    cert_p.write_text(data["node_cert"].strip() + "\n")
-    os.chmod(cert_p, 0o644)
+    write_atomic(keys_dir / "node_ed25519-cert.pub", data["node_cert"].strip() + "\n", mode=0o644)
 
 if data.get("ca_pub"):
     auth_p = ssh_dir / "authorized_keys"
-    auth_p.touch(exist_ok=True)
-    txt = auth_p.read_text()
+    txt = auth_p.read_text() if auth_p.exists() else ""
     begin, end = "# BEGIN FLEET-CA (managed by fleet sync)", "# END FLEET-CA"
     pat = re.compile(re.escape(begin) + r".*?" + re.escape(end) + r"\n?", re.S)
-    cleaned = pat.sub("", txt).rstrip("\n")
-    block = f'{begin}\ncert-authority,principals="{data["ssh_user"]}" {data["ca_pub"].strip()}\n{end}\n'
-    auth_p.write_text((cleaned + "\n\n" if cleaned else "") + block)
-    os.chmod(auth_p, 0o600)
+    cleaned = pat.sub("", txt)
+    # Prune any legacy v1 shared fleet-mesh@ key now that per-node CA certs are active
+    kept = [ln for ln in cleaned.splitlines() if " fleet-mesh@" not in ln]
+    cleaned_s = "\n".join(kept).rstrip("\n")
+    from_opt = f'from="{data["ca_from"]}",' if data.get("ca_from") else ""
+    block = f'{begin}\ncert-authority,{from_opt}principals="{data["ssh_user"]}" {data["ca_pub"].strip()}\n{end}\n'
+    write_atomic(auth_p, (cleaned_s + "\n\n" if cleaned_s else "") + block, mode=0o600)
 
 # 2. ~/.ssh/config Include + config.d/fleet.conf
-(conf_d / "fleet.conf").write_text(data["ssh_conf"])
-os.chmod(conf_d / "fleet.conf", 0o600)
+write_atomic(conf_d / "fleet.conf", data["ssh_conf"], mode=0o600)
 
 ssh_cfg = ssh_dir / "config"
 include_line = "Include ~/.ssh/config.d/*.conf"
 old_cfg = ssh_cfg.read_text() if ssh_cfg.exists() else ""
 if include_line not in old_cfg.splitlines():
-    ssh_cfg.write_text(include_line + "\n\n" + old_cfg.lstrip("\n"))
-    os.chmod(ssh_cfg, 0o600)
+    write_atomic(ssh_cfg, include_line + "\n\n" + old_cfg.lstrip("\n"), mode=0o600)
 
 # 3. Merge known_hosts cleanly
 kh_p = ssh_dir / "known_hosts"
@@ -1246,9 +1394,7 @@ if added_kh:
         fh.write("\n".join(added_kh) + "\n")
 
 # 4. Sync fleet.json + fleet CLI + fleet-mcp + cross-agent MCP & skills
-cfg_p = fleet_dir / "fleet.json"
-cfg_p.write_text(data["fleet_json"])
-os.chmod(cfg_p, 0o600)
+write_atomic(fleet_dir / "fleet.json", data["fleet_json"], mode=0o600)
 
 cli_p = bin_dir / "fleet"
 cli_p.write_text(data["fleet_cli"])
@@ -1385,9 +1531,21 @@ print(f"SYNC_OK peers={len(peers)} ip={data['mesh_ip']}")
 
 
 def cmd_init(args: argparse.Namespace) -> None:
-    pub_ip = args.public_ip or detect_primary_ip()
-    user = args.user or DEFAULT_SSH_USER
-    port = args.ssh_port or DEFAULT_SSH_PORT
+    try:
+        args.name = validate_identifier(args.name, "controller name")
+        args.iface = validate_iface(args.iface)
+        args.domain = validate_identifier(args.domain, "domain")
+        args.zone = validate_identifier(args.zone, "zone")
+        args.cert_ttl = validate_ttl(args.cert_ttl)
+        ipaddress.ip_network(args.subnet)
+        pub_ip = validate_ip_addr(args.public_ip or detect_primary_ip(), "public_ip")
+        user = validate_ssh_user(args.user or DEFAULT_SSH_USER)
+        port = validate_port(args.ssh_port or DEFAULT_SSH_PORT, "ssh_port")
+        args.wg_port = validate_port(args.wg_port, "wg_port")
+        if args.mesh_ip:
+            validate_ip_addr(args.mesh_ip, "mesh_ip")
+    except ValueError as exc:
+        die(str(exc))
     if CONFIG_PATH.exists() and not args.force:
         die(f"{CONFIG_PATH} already exists. Pass --force to re-initialize, or use 'fleet add'.")
 
@@ -1671,9 +1829,15 @@ node_key = home / ".fleet/keys/node_ed25519"
 node_cert = home / ".fleet/keys/node_ed25519-cert.pub"
 node_key_ok = node_key.exists() and (os.stat(node_key).st_mode & 0o777) == 0o600
 cert_ok = False
+cert_least_priv = False
 if node_cert.exists():
     p = subprocess.run(["ssh-keygen", "-L", "-f", str(node_cert)], text=True, capture_output=True)
     cert_ok = p.returncode == 0 and "Key ID:" in p.stdout
+    bad_exts = ("permit-X11-forwarding", "permit-agent-forwarding", "permit-user-rc")
+    cert_least_priv = cert_ok and not any(b in p.stdout for b in bad_exts)
+auth_txt = (home / ".ssh/authorized_keys").read_text() if (home / ".ssh/authorized_keys").exists() else ""
+ca_from_ok = any(ln.startswith("cert-authority,from=") for ln in auth_txt.splitlines())
+legacy_key_present = any(" fleet-mesh@" in ln for ln in auth_txt.splitlines())
 wg_key_mode = None
 p_wk = subprocess.run(["sudo", "-n", "stat", "-c", "%a", f"/etc/wireguard/{iface}.key"], text=True, capture_output=True)
 if p_wk.returncode == 0:
@@ -1693,6 +1857,9 @@ print(json.dumps({{
     "psks_exists": psks_exists,
     "node_key_ok": node_key_ok,
     "cert_ok": cert_ok,
+    "cert_least_priv": cert_least_priv,
+    "ca_from_ok": ca_from_ok,
+    "legacy_key_present": legacy_key_present,
     "wg_key_mode": wg_key_mode,
     "psk_active": psk_active,
     "psk_total": psk_total,
@@ -1703,7 +1870,8 @@ print(json.dumps({{
             return [{"check": f"remote:{n['name']}:reachable", "ok": False, "severity": "critical", "detail": (proc.stderr or proc.stdout).strip()[:160]}]
         st = json.loads(proc.stdout.strip().splitlines()[-1])
         res = [
-            {"check": f"remote:{n['name']}:node_key_cert", "ok": bool(st["node_key_ok"] and st["cert_ok"]), "severity": "high", "detail": f"node_key_0600={st['node_key_ok']} ca_cert_valid={st['cert_ok']}"},
+            {"check": f"remote:{n['name']}:node_key_cert", "ok": bool(st["node_key_ok"] and st["cert_ok"] and st["cert_least_priv"]), "severity": "high", "detail": f"node_key_0600={st['node_key_ok']} ca_cert_valid={st['cert_ok']} least_priv={st['cert_least_priv']}"},
+            {"check": f"remote:{n['name']}:ca_source_ip_lock", "ok": bool(st["ca_from_ok"] and not st["legacy_key_present"]), "severity": "high", "detail": f"from_lock={st['ca_from_ok']} legacy_shared_key={st['legacy_key_present']}"},
             {"check": f"remote:{n['name']}:wg_key_mode", "ok": st["wg_key_mode"] == "600", "severity": "high", "detail": f"/etc/wireguard/{iface}.key mode={st['wg_key_mode']}"},
             {"check": f"remote:{n['name']}:wg_kernel_psks", "ok": st["psk_total"] > 0 and st["psk_active"] == st["psk_total"], "severity": "medium", "detail": f"{st['psk_active']}/{st['psk_total']} kernel WG peers have active PQ-PSK"},
         ]
@@ -1779,6 +1947,16 @@ def cmd_topology(args: argparse.Namespace) -> None:
 
 def cmd_add_client(args: argparse.Namespace) -> None:
     """Register a NAT/laptop/mobile WireGuard client without SSHing into it and output its .conf."""
+    try:
+        args.name = validate_identifier(args.name, "client name")
+        args.zone = validate_identifier(args.zone, "zone")
+        if args.user:
+            validate_ssh_user(args.user)
+        validate_port(args.ssh_port, "ssh_port")
+        if args.mesh_ip:
+            validate_ip_addr(args.mesh_ip, "mesh_ip")
+    except ValueError as exc:
+        die(str(exc))
     cfg = load_config()
     if find_node(cfg, args.name):
         die(f"Node '{args.name}' already exists.")
@@ -1824,8 +2002,7 @@ def cmd_add_client(args: argparse.Namespace) -> None:
     )
     if args.out:
         out_p = Path(args.out).expanduser()
-        out_p.write_text(conf)
-        os.chmod(out_p, 0o600)
+        write_secret_atomic(out_p, conf, mode=0o600)
         print(f"[OK] added NAT client '{args.name}' ({mesh_ip}) and wrote WireGuard config -> {out_p} (0600)")
     else:
         print(conf)
@@ -1849,8 +2026,7 @@ def cmd_export_wg(args: argparse.Namespace) -> None:
     )
     if args.out:
         out_p = Path(args.out).expanduser()
-        out_p.write_text(conf)
-        os.chmod(out_p, 0o600)
+        write_secret_atomic(out_p, conf, mode=0o600)
         print(f"[OK] exported WireGuard config for '{node['name']}' -> {out_p}")
     else:
         sys.stdout.write(conf)
@@ -2247,9 +2423,10 @@ def cmd_job(args: argparse.Namespace) -> None:
                 die(f"Unknown node '{args.target}'.")
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        job_id = args.name or f"job-{ts}-{secrets.token_hex(3)}"
-        if not re.match(r"^[A-Za-z0-9._-]+$", job_id):
-            die("Job ID must contain only alphanumerics, '.', '_', or '-'.")
+        try:
+            job_id = validate_job_id(args.name or f"job-{ts}-{secrets.token_hex(3)}")
+        except ValueError as exc:
+            die(str(exc))
 
         payload = {
             "job_id": job_id,
@@ -2262,7 +2439,11 @@ def cmd_job(args: argparse.Namespace) -> None:
 import json, os, pathlib, shlex, subprocess, sys
 
 d = json.load(sys.stdin)
-job_dir = pathlib.Path.home() / ".fleet" / "jobs" / d["job_id"]
+jobs_root = (pathlib.Path.home() / ".fleet" / "jobs").resolve()
+jobs_root.mkdir(parents=True, exist_ok=True)
+job_dir = (jobs_root / d["job_id"]).resolve()
+if job_dir.parent != jobs_root:
+    raise SystemExit("Invalid job_id path")
 job_dir.mkdir(parents=True, exist_ok=True)
 log_f = job_dir / "output.log"
 rc_f = job_dir / "exit_code"
@@ -2388,11 +2569,18 @@ print(json.dumps(jobs))
     node = find_node(cfg, args.node)
     if not node:
         die(f"Unknown node '{args.node}'.")
+    try:
+        safe_job_id = validate_job_id(args.job_id)
+    except ValueError as exc:
+        die(str(exc))
 
     if action == "status":
         remote_py = f"""
 import json, os, pathlib
-d = pathlib.Path.home() / ".fleet" / "jobs" / {args.job_id!r}
+root = (pathlib.Path.home() / ".fleet" / "jobs").resolve()
+d = (root / {safe_job_id!r}).resolve()
+if d.parent != root:
+    raise SystemExit("Invalid job_id")
 mf = d / "meta.json"
 if not mf.exists():
     raise SystemExit("Job not found")
@@ -2435,7 +2623,11 @@ print(json.dumps(m))
     if action == "logs":
         remote_py = f"""
 import pathlib
-lf = pathlib.Path.home() / ".fleet" / "jobs" / {args.job_id!r} / "output.log"
+root = (pathlib.Path.home() / ".fleet" / "jobs").resolve()
+d = (root / {safe_job_id!r}).resolve()
+if d.parent != root:
+    raise SystemExit("Invalid job_id")
+lf = d / "output.log"
 if not lf.exists():
     raise SystemExit("Job log not found")
 lines = lf.read_text(errors="replace").splitlines()
@@ -2454,7 +2646,10 @@ for ln in lines[-{int(args.tail)}:]:
             die("Signal must be TERM, KILL, or INT.")
         remote_py = f"""
 import json, os, pathlib, signal
-d = pathlib.Path.home() / ".fleet" / "jobs" / {args.job_id!r}
+root = (pathlib.Path.home() / ".fleet" / "jobs").resolve()
+d = (root / {safe_job_id!r}).resolve()
+if d.parent != root:
+    raise SystemExit("Invalid job_id")
 mf = d / "meta.json"
 if not mf.exists():
     raise SystemExit("Job not found")
@@ -2502,20 +2697,25 @@ def cmd_copy(args: argparse.Namespace) -> None:
     if ":" not in args.dest:
         die("Destination must be <target>:<remote_path> (e.g., worker-1:/tmp/ or workers:/tmp/).")
     target_spec, remote_path = args.dest.split(":", 1)
+    try:
+        validate_safe_path_arg(args.src, "src")
+        validate_safe_path_arg(remote_path, "remote_path")
+    except ValueError as exc:
+        die(str(exc))
     nodes = [n for n in resolve_targets(cfg, target_spec) if not n.get("client_only")]
 
     def copy_one(n: dict[str, Any]) -> dict[str, Any]:
         if is_local_node(n):
-            p = run_local(["rsync", "-az", args.src, remote_path], timeout=args.timeout)
+            p = run_local(["rsync", "-az", "--", args.src, remote_path], timeout=args.timeout)
             return {"node": n["name"], "returncode": p.returncode, "stderr": p.stderr}
         host = pick_ssh_host(cfg, n, args.via)
-        user = n.get("ssh_user", DEFAULT_SSH_USER)
+        user = validate_ssh_user(n.get("ssh_user", DEFAULT_SSH_USER))
         cmd = ["rsync", "-az", "-e", rsync_ssh_cmd(n)]
         if args.delete:
             cmd.append("--delete")
         for ex_pat in args.exclude or []:
             cmd.extend(["--exclude", ex_pat])
-        cmd.extend([args.src, f"{user}@{host}:{remote_path}"])
+        cmd.extend(["--", args.src, f"{user}@{host}:{remote_path}"])
         p = run_local(cmd, timeout=args.timeout)
         return {"node": n["name"], "mesh_ip": n["mesh_ip"], "returncode": p.returncode, "stderr": p.stderr.strip()}
 
@@ -2540,12 +2740,17 @@ def cmd_pull(args: argparse.Namespace) -> None:
     if ":" not in args.src:
         die("Source must be <node>:<remote_path> (e.g., worker-1:/tmp/result.json).")
     node_spec, remote_path = args.src.split(":", 1)
+    try:
+        validate_safe_path_arg(remote_path, "remote_path")
+        validate_safe_path_arg(args.dest, "dest")
+    except ValueError as exc:
+        die(str(exc))
     n = find_node(cfg, node_spec)
     if not n:
         die(f"Unknown node '{node_spec}'.")
     host = pick_ssh_host(cfg, n, args.via)
-    user = n.get("ssh_user", DEFAULT_SSH_USER)
-    p = run_local(["rsync", "-az", "-e", rsync_ssh_cmd(n), f"{user}@{host}:{remote_path}", args.dest], timeout=args.timeout)
+    user = validate_ssh_user(n.get("ssh_user", DEFAULT_SSH_USER))
+    p = run_local(["rsync", "-az", "-e", rsync_ssh_cmd(n), "--", f"{user}@{host}:{remote_path}", args.dest], timeout=args.timeout)
     if p.returncode != 0:
         die(p.stderr.strip() or f"rsync failed ({p.returncode})")
     if args.json:
@@ -2555,6 +2760,23 @@ def cmd_pull(args: argparse.Namespace) -> None:
 
 
 def cmd_add(args: argparse.Namespace) -> None:
+    try:
+        args.name = validate_identifier(args.name, "node name")
+        args.zone = validate_identifier(args.zone, "zone")
+        args.wg_port = validate_port(args.wg_port, "wg_port")
+        user, host, port = parse_target_uri(args.target)
+        if args.port:
+            port = args.port
+        user = validate_ssh_user(user)
+        host = validate_ip_addr(host, "host IP") if host not in ("localhost",) else host
+        port = validate_port(port, "ssh_port")
+        if args.mesh_ip:
+            validate_ip_addr(args.mesh_ip, "mesh_ip")
+        for a in (args.alias or "").split(","):
+            if a.strip():
+                validate_identifier(a, "alias")
+    except ValueError as exc:
+        die(str(exc))
     _, ca_pub = ensure_ca_key()
     if CONFIG_PATH.exists():
         cfg = load_config()
@@ -2577,9 +2799,6 @@ def cmd_add(args: argparse.Namespace) -> None:
             "nodes": [],
         }
 
-    user, host, port = parse_target_uri(args.target)
-    if args.port:
-        port = args.port
     existing = find_node(cfg, args.name) or find_node(cfg, host)
     local_check = host in local_ips() or host in ("localhost", "127.0.0.1") or args.local
     iface = cfg["mesh"]["interface"]

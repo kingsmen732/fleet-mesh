@@ -313,7 +313,7 @@ class TestJobsStreamingAndMCP(unittest.TestCase):
             ]
             for framing in (False, True):
                 resps = self._run_mcp(reqs, env, use_content_length=framing)
-                self.assertEqual(resps[0]["result"]["serverInfo"]["version"], "2.0.0")
+                self.assertEqual(resps[0]["result"]["serverInfo"]["version"], "2.1.0")
                 self.assertEqual(len(resps[1]["result"]["tools"]), 17)
                 self.assertEqual(len(resps[2]["result"]["resources"]), 2)
                 inv = json.loads(resps[3]["result"]["contents"][0]["text"])

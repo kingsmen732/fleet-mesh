@@ -28,7 +28,9 @@ import sys
 import time
 from typing import Any
 
-SERVER_INFO = {"name": "fleet-mesh", "version": "2.0.0"}
+SERVER_INFO = {"name": "fleet-mesh", "version": "2.1.0"}
+VALID_POLICIES = {"full", "safe", "readonly"}
+MAX_MESSAGE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap against OOM / framing DoS
 
 READONLY_TOOLS = {
     "fleet_list",
@@ -43,15 +45,24 @@ READONLY_TOOLS = {
 }
 
 DANGEROUS_CMD_PATTERNS = [
-    r"(^|[;&|\s])rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/($|\s)|/\*|\$HOME|~)",
-    r"(^|[;&|\s])rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/($|\s)|/\*|\$HOME|~)",
-    r"\bmkfs(\.\w+)?\b",
+    r"(^|[;&|\s])rm\s+[^\n]*(--recursive|--force|--no-preserve-root|-[a-zA-Z]*[rf][a-zA-Z]*[rf])[^\n]*(\s/($|\s)|/\*|\$HOME|~)",
+    r"(^|[;&|\s])rm\s+[^\n]*--no-preserve-root",
+    r"\b(mkfs(\.\w+)?|wipefs|shred)\b",
     r"\bdd\s+[^\n]*\bof=/dev/(sd|nvme|vd|hd|xvd|mmcblk)",
     r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
     r"(^|[;&|\s])(shutdown|poweroff|halt|reboot|init\s+[06])\b",
     r">\s*/dev/(sd|nvme|vd|hd|xvd)[a-z0-9]*",
+    r"\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b",
+    r"\bbase64\b[^\n|]*(-d|--decode)[^\n|]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b",
+    r"\bchmod\s+[^\n]*-R[^\n]*\s+777\s+/(\s|$)",
 ]
 DANGEROUS_RE = re.compile("|".join(DANGEROUS_CMD_PATTERNS), re.I)
+
+SENSITIVE_PATH_PATTERNS = [
+    r"(\.fleet/(ca|keys)|/etc/wireguard|fleet_ca\b|psks\.json\b|wg-fleet\.key\b|node_ed25519\b)",
+    r"(\.ssh/authorized_keys\b|\.ssh/id_[a-z0-9_]+\b)",
+]
+SENSITIVE_PATH_RE = re.compile("|".join(SENSITIVE_PATH_PATTERNS), re.I)
 
 
 def resolve_fleet_bin() -> str:
@@ -96,42 +107,110 @@ def write_audit(tool: str, args: dict[str, Any], allowed: bool, ok: bool, durati
         }
         if note:
             rec["note"] = note[:200]
-        with p.open("a", encoding="utf-8") as fh:
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
         os.chmod(p, 0o600)
     except OSError:
         pass
 
 
+def _resolve_canonical_nodes(spec: str) -> list[str] | None:
+    """Resolve node names, aliases, FQDNs, IPs, and group selectors against fleet.json when available."""
+    fleet_dir = Path(os.environ.get("FLEET_DIR", str(Path.home() / ".fleet"))).expanduser()
+    cfg_p = fleet_dir / "fleet.json"
+    if not cfg_p.exists():
+        return None
+    try:
+        cfg = json.loads(cfg_p.read_text())
+    except Exception:
+        return None
+    domain = str(cfg.get("mesh", {}).get("domain", "fleet")).lower()
+    nodes = cfg.get("nodes", [])
+    resolved: list[str] = []
+    for raw_tok in [t.strip() for t in spec.split(",") if t.strip()]:
+        low = raw_tok.lower()
+        if low == "all":
+            resolved.extend(n["name"].lower() for n in nodes)
+        elif low == "workers":
+            resolved.extend(n["name"].lower() for n in nodes if n.get("role", "worker") == "worker")
+        elif low in ("controller", "controllers"):
+            resolved.extend(n["name"].lower() for n in nodes if n.get("role") == "controller")
+        elif low in ("relay", "relays"):
+            resolved.extend(n["name"].lower() for n in nodes if n.get("relay") or n.get("role") in ("controller", "relay"))
+        elif low.startswith("@"):
+            tag = low[1:]
+            resolved.extend(n["name"].lower() for n in nodes if tag in [t.lower() for t in n.get("tags", [])])
+        elif low.startswith("zone:"):
+            z = low.split(":", 1)[1]
+            resolved.extend(n["name"].lower() for n in nodes if str(n.get("zone", "default")).lower() == z)
+        else:
+            key = low[: -(len(domain) + 1)] if low.endswith("." + domain) else low
+            matched = None
+            for n in nodes:
+                names = {
+                    n["name"].lower(),
+                    str(n.get("hostname", "")).lower(),
+                    str(n.get("mesh_ip", "")).lower(),
+                    str(n.get("public_ip", "")).lower(),
+                    *(a.lower() for a in n.get("aliases", [])),
+                }
+                names.discard("")
+                if key in names:
+                    matched = n["name"].lower()
+                    break
+            resolved.append(matched or low)
+    return resolved
+
+
 def check_policy(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
-    """Enforce optional FLEET_MCP_POLICY, FLEET_MCP_ALLOWED_NODES, and FLEET_MCP_DENY_REGEX."""
+    """Fail-closed enforcement of FLEET_MCP_POLICY, FLEET_MCP_ALLOWED_NODES, and FLEET_MCP_DENY_REGEX."""
     policy = os.environ.get("FLEET_MCP_POLICY", "full").strip().lower()
+    if policy not in VALID_POLICIES:
+        return False, f"Invalid FLEET_MCP_POLICY={policy!r} (valid: full, safe, readonly). Failing closed."
+
     if policy == "readonly" and tool not in READONLY_TOOLS:
         return False, f"Policy 'readonly' denies mutating tool '{tool}'."
 
+    cmd_str = str(args.get("command") or "")
     if policy == "safe":
         if tool in ("fleet_remove", "fleet_rotate_keys"):
             return False, f"Policy 'safe' denies destructive infrastructure tool '{tool}'."
-        cmd_str = str(args.get("command") or "")
         if cmd_str and DANGEROUS_RE.search(cmd_str):
             return False, "Policy 'safe' blocked a potentially destructive shell command pattern."
+        if cmd_str and SENSITIVE_PATH_RE.search(cmd_str):
+            return False, "Policy 'safe' blocked command referencing sensitive mesh/SSH key material."
+        for path_key in ("src", "dest", "cwd"):
+            pval = str(args.get(path_key) or "")
+            if pval and SENSITIVE_PATH_RE.search(pval):
+                return False, f"Policy 'safe' blocked access to sensitive key/auth path in '{path_key}'."
 
     deny_rx = os.environ.get("FLEET_MCP_DENY_REGEX", "").strip()
     if deny_rx:
-        cmd_str = str(args.get("command") or "")
         if cmd_str and re.search(deny_rx, cmd_str):
             return False, "Command blocked by FLEET_MCP_DENY_REGEX policy."
 
     allowed_nodes_raw = os.environ.get("FLEET_MCP_ALLOWED_NODES", "").strip()
     if allowed_nodes_raw:
-        allowed = {x.strip().lower() for x in allowed_nodes_raw.split(",") if x.strip()}
-        target_field = args.get("target") or args.get("node") or ""
+        allowed_raw_set = {x.strip().lower() for x in allowed_nodes_raw.split(",") if x.strip()}
+        resolved_allowed = _resolve_canonical_nodes(allowed_nodes_raw)
+        allowed = allowed_raw_set | (set(resolved_allowed) if resolved_allowed is not None else set())
+
+        target_field = args.get("target") or args.get("node") or args.get("name") if tool in (
+            "fleet_exec", "fleet_job_start", "fleet_job_status", "fleet_job_logs", "fleet_job_kill", "fleet_remove"
+        ) else ""
         if tool == "fleet_copy" and isinstance(args.get("dest"), str) and ":" in args["dest"]:
             target_field = args["dest"].split(":", 1)[0]
         elif tool == "fleet_pull" and isinstance(args.get("src"), str) and ":" in args["src"]:
             target_field = args["src"].split(":", 1)[0]
+
         if target_field:
-            requested = [t.strip().lower() for t in str(target_field).split(",") if t.strip()]
+            if str(target_field).strip().lower() == "auto":
+                return False, "Target 'auto' is denied when FLEET_MCP_ALLOWED_NODES is active; specify an allowed node explicitly."
+            resolved_targets = _resolve_canonical_nodes(str(target_field))
+            requested = resolved_targets if resolved_targets is not None else [
+                t.strip().lower() for t in str(target_field).split(",") if t.strip()
+            ]
             disallowed = [t for t in requested if t not in allowed]
             if disallowed:
                 return False, f"Target(s) {disallowed} not permitted by FLEET_MCP_ALLOWED_NODES."
@@ -567,20 +646,26 @@ class StdioTransport:
 
     def read_message(self) -> dict[str, Any] | None:
         while True:
-            line = sys.stdin.buffer.readline()
+            line = sys.stdin.buffer.readline(MAX_MESSAGE_BYTES + 1)
             if not line:
                 return None
+            if len(line) > MAX_MESSAGE_BYTES:
+                raise ValueError(f"Frame exceeds {MAX_MESSAGE_BYTES} byte limit")
             stripped = line.strip()
             if not stripped:
                 continue
             if stripped.lower().startswith(b"content-length:"):
                 self.use_content_length = True
                 length = int(stripped.split(b":", 1)[1].strip())
+                if length <= 0 or length > MAX_MESSAGE_BYTES:
+                    raise ValueError(f"Invalid Content-Length {length} (max {MAX_MESSAGE_BYTES})")
                 while True:
-                    hdr = sys.stdin.buffer.readline()
+                    hdr = sys.stdin.buffer.readline(8192)
                     if not hdr or hdr in (b"\r\n", b"\n"):
                         break
                 body = sys.stdin.buffer.read(length)
+                if len(body) != length:
+                    raise ValueError("Truncated MCP message body")
                 return json.loads(body.decode("utf-8"))
             return json.loads(stripped.decode("utf-8"))
 

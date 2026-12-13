@@ -18,7 +18,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Syntax check scripts
         run: |
-          python3 -m py_compile bin/fleet bin/fleet-mcp tests/test_fleet.py
+          python3 -m py_compile bin/fleet bin/fleet-mcp tests/test_fleet.py tests/test_security.py
           bash -n install.sh uninstall.sh
       - name: Run full unit, OpenSSH CA, topology, job & MCP stdio test suite
         run: python3 -m unittest discover -s tests -v
