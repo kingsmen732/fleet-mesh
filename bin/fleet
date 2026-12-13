@@ -1469,7 +1469,8 @@ print(json.dumps({{'src': src_name, 'wg_up': wg_up, 'peers': out}}))
     else:
         names = [n["name"] for n in nodes]
         print(f"Full N×N Mesh Doctor ({iface}): {ok_links}/{total_links} directed peer links PASS (WireGuard ICMP + passwordless SSH)")
-        header = f"{'FROM \\ TO':<12} " + " ".join(f"{nm:<10}" for nm in names)
+        corner = "FROM \\ TO"
+        header = f"{corner:<12} " + " ".join(f"{nm:<10}" for nm in names)
         print(header)
         print("-" * len(header))
         for row in matrix:
