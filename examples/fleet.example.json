@@ -1,31 +1,38 @@
 {
-  "version": 1,
+  "version": 2,
   "mesh": {
     "interface": "wg-fleet",
     "subnet": "10.77.0.0/16",
     "domain": "fleet",
     "wg_port": 51820,
-    "ssh_key_path": "~/.fleet/keys/fleet_ed25519"
+    "topology": "full",
+    "cert_ttl": "30d",
+    "preshared_keys": true,
+    "ca_pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleControllerCAPublicKeyOnlyPlaceholder fleet-ca@controller",
+    "ssh_key_path": "~/.fleet/keys/node_ed25519"
   },
   "controller": "controller",
   "nodes": [
     {
       "name": "controller",
-      "hostname": "ctrl-01",
+      "hostname": "ctrl-eu-1",
       "aliases": [
-        "ctrl-01"
+        "ctrl-eu-1"
       ],
       "public_ip": "203.0.113.10",
       "ssh_user": "ubuntu",
       "ssh_port": 22,
       "mesh_ip": "10.77.0.1",
       "wg_port": 51820,
-      "wg_pubkey": "EXAMPLE_PUBLIC_KEY_CONTROLLER_REPLACE_VIA_FLEET_INIT=",
+      "wg_pubkey": "EXAMPLE_WG_PUBKEY_CONTROLLER_REPLACE_VIA_INIT=",
+      "ssh_pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleNode0PubKeyPlaceholder fleet-node@ctrl-eu-1",
       "role": "controller",
+      "relay": true,
+      "nat": false,
+      "zone": "eu",
       "tags": [
         "controller"
       ],
-      "bootstrap_key": "~/.fleet/keys/fleet_ed25519",
       "specs": {
         "cpus": 4,
         "ram_gb": 8.0,
@@ -45,13 +52,16 @@
       "ssh_port": 22,
       "mesh_ip": "10.77.0.2",
       "wg_port": 51820,
-      "wg_pubkey": "EXAMPLE_PUBLIC_KEY_WORKER_1_REPLACE_VIA_FLEET_ADD=",
+      "wg_pubkey": "EXAMPLE_WG_PUBKEY_WORKER_1_REPLACE_VIA_ADD=",
+      "ssh_pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleNode1PubKeyPlaceholder fleet-node@build-eu-1",
       "role": "worker",
+      "relay": false,
+      "nat": false,
+      "zone": "eu",
       "tags": [
         "worker",
         "build"
       ],
-      "bootstrap_key": "~/.ssh/id_ed25519",
       "specs": {
         "cpus": 16,
         "ram_gb": 32.0,
@@ -71,13 +81,16 @@
       "ssh_port": 2222,
       "mesh_ip": "10.77.0.3",
       "wg_port": 51820,
-      "wg_pubkey": "EXAMPLE_PUBLIC_KEY_WORKER_2_REPLACE_VIA_FLEET_ADD=",
-      "role": "worker",
+      "wg_pubkey": "EXAMPLE_WG_PUBKEY_WORKER_2_REPLACE_VIA_ADD=",
+      "ssh_pubkey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleNode2PubKeyPlaceholder fleet-node@gpu-us-1",
+      "role": "relay",
+      "relay": true,
+      "nat": false,
+      "zone": "us",
       "tags": [
         "worker",
         "gpu"
       ],
-      "bootstrap_key": "~/.ssh/id_ed25519",
       "specs": {
         "cpus": 32,
         "ram_gb": 128.0,
@@ -85,6 +98,27 @@
         "arch": "x86_64",
         "os": "Ubuntu 24.04 LTS"
       }
+    },
+    {
+      "name": "laptop-1",
+      "hostname": "laptop-1",
+      "aliases": [],
+      "public_ip": "",
+      "ssh_user": "ubuntu",
+      "ssh_port": 22,
+      "mesh_ip": "10.77.0.4",
+      "wg_port": 51820,
+      "wg_pubkey": "EXAMPLE_WG_PUBKEY_LAPTOP_1_REPLACE_VIA_ADD_CLIENT=",
+      "role": "worker",
+      "relay": false,
+      "nat": true,
+      "client_only": true,
+      "zone": "eu",
+      "tags": [
+        "client",
+        "nat"
+      ],
+      "specs": {}
     }
   ]
 }

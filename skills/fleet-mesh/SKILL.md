@@ -1,58 +1,57 @@
 ---
 name: fleet-mesh
-description: Operate, inspect, schedule workloads across, copy files between, and scale a multi-server WireGuard + SSH full mesh (`fleet` CLI & `fleet-mesh` MCP server). Use whenever running commands on remote build servers, picking the least-loaded server, syncing files across servers, checking fleet health, or onboarding/removing servers across Claude Code, Codex, Gemini CLI, or Antigravity.
+description: Operate, inspect, schedule workloads across, run async background jobs on, copy files between, audit, and scale a zero-trust WireGuard + CA-SSH mesh (`fleet` CLI & `fleet-mesh` MCP server). Use whenever running commands on remote servers, picking the least-loaded server, launching long-running background jobs, syncing files, rotating keys, checking security/connectivity, or onboarding/removing servers across Claude Code, Codex, Gemini CLI, or Antigravity.
 ---
 
-# Fleet Mesh (`fleet` CLI + `fleet-mesh` MCP)
+# Fleet Mesh v2 (`fleet` CLI + `fleet-mesh` MCP)
 
-Every server in the fleet participates in a **full N×N encrypted WireGuard L3 mesh (`wg-fleet`, `10.77.0.0/16`)** with **private `.fleet` DNS (`/etc/hosts`)** and **passwordless multiplexed SSH (`~/.ssh/config.d/fleet.conf` + `~/.fleet/keys/fleet_ed25519`)**.
-
-Any node can reach any other node directly by short name (`controller`, `worker-1`, `worker-2`), alias, `.fleet` FQDN (`worker-1.fleet`), or mesh IP (`10.77.0.X`).
-
-## Source of Truth
-- Inventory: `~/.fleet/fleet.json` (synced identically to every node)
-- CLI: `fleet` (`~/.local/bin/fleet`, symlinked at `/usr/local/bin/fleet`)
-- MCP Server: `fleet-mcp` (registered as `fleet-mesh` in Claude Code, Codex, Gemini CLI, and Antigravity)
-- Direct SSH: `ssh worker-1`, `ssh worker-1.fleet`, or `ssh worker-1-pub` (public IP fallback)
+Every server participates in an **encrypted WireGuard L3 overlay (`wg-fleet`, `10.77.0.0/16`)** with **per-pair post-quantum PresharedKeys**, **private `.fleet` DNS**, **per-node isolated SSH keys signed by a controller-only OpenSSH User CA**, and selectable **topologies (`full`, `hub-spoke`, `hybrid` + NAT relay clients)**.
 
 ## Common Commands (CLI or Equivalent `fleet_*` MCP Tools)
 
 ```bash
-# 1. Inspect inventory & live parallel health across all servers
+# 1. Inspect inventory, topology & live parallel health
 fleet list
 fleet status
-fleet status --json
+fleet topology show
+fleet audit
 
-# 2. Pick the least-loaded healthy worker automatically
+# 2. Pick least-loaded healthy server(s) automatically
 fleet pick                          # prints best worker name
-fleet pick --min-ram-gb 16 --json   # filter by available RAM
-fleet pick --tag gpu -n 2           # pick top 2 nodes matching @gpu
+fleet pick --min-ram-gb 16 --json   # resource-filtered JSON
+fleet pick --tag gpu --zone us -n 2 # tag + zone filtering
 
-# 3. Execute commands on one, several, tagged, or all servers (parallel by default)
-fleet exec worker-1 -- "hostname && nproc && free -h"
-fleet exec worker-1,worker-2 -- "docker ps"
-fleet exec workers -- "df -h /"
+# 3. Execute commands (parallel by default, or live streaming)
+fleet exec worker-1 -- "hostname && nproc"
+fleet exec workers --stream -- "make test"
 fleet exec @gpu -- "nvidia-smi"
-fleet exec all --json -- "uptime"
+fleet exec zone:eu --json -- "uptime"
 
-# 4. Copy / pull files directly over the encrypted WireGuard mesh
+# 4. Detached background jobs (never block MCP timeouts on long builds/evals!)
+fleet job start auto --tag build -- "make -j16 all"
+fleet job list
+fleet job status worker-1 <job_id>
+fleet job logs worker-1 <job_id> --tail 100
+fleet job kill worker-1 <job_id>
+
+# 5. Encrypted file transfer over WireGuard
 fleet copy ./artifact.tar.gz workers:/tmp/
-fleet copy ./src/ worker-1,worker-2:/opt/work/
 fleet pull worker-1:/tmp/result.json ./result.json
 
-# 5. Scale the fleet — add or remove a server in ONE command
-fleet add worker-3 ubuntu@203.0.113.13:22 --alias build-3 --tags worker,build
-fleet remove worker-3
+# 6. Scale servers, NAT laptops/clients & topologies
+fleet add worker-3 ubuntu@203.0.113.13:22 --zone eu --tags worker,build
+fleet add-client my-laptop --zone eu --out ~/my-laptop.conf
+fleet topology set hub-spoke     # O(1) worker peers for 100-1000+ nodes
+fleet remove worker-3 --rotate-ca
 
-# 6. Converge mesh configs, keys, CLI & skills across all nodes (zero downtime)
-fleet sync
-
-# 7. Verify all N*(N-1) directed WireGuard + SSH peer links
-fleet doctor
+# 7. Zero-downtime key rotation, benchmark & N×N doctor
+fleet rotate-keys --all          # rotates CA, per-node SSH keys, WG keys & PSKs
+fleet bench                      # WG ping p95 + multiplexed SSH latency
+fleet doctor                     # full N×N WireGuard + CA-cert SSH matrix
 ```
 
 ## Operational Rules
-1. Call `fleet pick` (or `fleet_pick`) before scheduling heavy builds or evaluations so workloads spread across idle capacity.
-2. Prefer `fleet exec` / `fleet copy` (or `ssh <node>`) over raw IP + identity-file flags; mesh SSH uses `ControlMaster` multiplexing over encrypted `10.77.0.X` links.
-3. Never commit `~/.fleet/fleet.json`, `~/.fleet/keys/`, or `/etc/wireguard/wg-fleet.key` into git repositories.
-4. Always verify topology changes with `fleet doctor`.
+1. Use `fleet job start auto -- <cmd>` (or `fleet_job_start`) for anything running longer than ~60 seconds so long builds/evals never time out.
+2. Call `fleet pick` before placing heavy workloads so CPU/RAM load spreads automatically.
+3. Keep `~/.fleet/ca/`, `~/.fleet/keys/`, `~/.fleet/fleet.json`, and `/etc/wireguard/wg-fleet.key` strictly out of Git.
+4. Set `FLEET_MCP_POLICY=safe` or `readonly` (plus `FLEET_MCP_ALLOWED_NODES`) whenever exposing `fleet-mcp` to untrusted or semi-autonomous workflows.

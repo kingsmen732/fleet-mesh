@@ -10,21 +10,22 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Syntax check scripts
         run: |
           python3 -m py_compile bin/fleet bin/fleet-mcp tests/test_fleet.py
           bash -n install.sh uninstall.sh
-      - name: Run unit and MCP protocol tests
+      - name: Run full unit, OpenSSH CA, topology, job & MCP stdio test suite
         run: python3 -m unittest discover -s tests -v
-      - name: Verify CLI help and zero private artifacts
+      - name: Verify CLI help and clean tree
         run: |
           chmod +x bin/fleet bin/fleet-mcp
+          ./bin/fleet --version
           ./bin/fleet --help > /dev/null
           test ! -e fleet.json
           test ! -d .fleet

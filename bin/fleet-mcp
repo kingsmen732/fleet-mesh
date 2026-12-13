@@ -1,23 +1,57 @@
 #!/usr/bin/env python3
 """
-fleet-mcp — Zero-dependency MCP stdio server exposing the scalable WireGuard + SSH
-fleet mesh to Claude Code, Codex, Gemini CLI, and Antigravity.
+fleet-mcp v2.0 — Zero-dependency MCP stdio server exposing the scalable
+zero-trust WireGuard + SSH fleet mesh to Claude Code, Codex, Gemini CLI,
+and Antigravity.
 
-Speaks standard MCP JSON-RPC 2.0 over stdio (supports both newline-delimited JSON
-and LSP-style Content-Length framing for broad client compatibility).
+Features:
+  - 16 structured JSON tools (inventory, live status, smart pick, parallel exec,
+    async detached jobs, encrypted copy/pull, onboarding/removal, zero-downtime
+    sync, topology management, security audit, and N×N doctor).
+  - 2 live MCP resources (`fleet://inventory`, `fleet://status`).
+  - Built-in policy guardrails (`FLEET_MCP_POLICY=full|safe|readonly`,
+    `FLEET_MCP_ALLOWED_NODES`, `FLEET_MCP_DENY_REGEX`).
+  - Structured JSONL audit trail (`~/.fleet/mcp-audit.jsonl`, mode `0600`).
+  - Supports both newline-delimited JSON and LSP `Content-Length` stdio framing.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 
-SERVER_INFO = {"name": "fleet-mesh", "version": "1.0.0"}
+SERVER_INFO = {"name": "fleet-mesh", "version": "2.0.0"}
+
+READONLY_TOOLS = {
+    "fleet_list",
+    "fleet_status",
+    "fleet_pick",
+    "fleet_doctor",
+    "fleet_audit",
+    "fleet_topology",
+    "fleet_job_list",
+    "fleet_job_status",
+    "fleet_job_logs",
+}
+
+DANGEROUS_CMD_PATTERNS = [
+    r"(^|[;&|\s])rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/($|\s)|/\*|\$HOME|~)",
+    r"(^|[;&|\s])rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/($|\s)|/\*|\$HOME|~)",
+    r"\bmkfs(\.\w+)?\b",
+    r"\bdd\s+[^\n]*\bof=/dev/(sd|nvme|vd|hd|xvd|mmcblk)",
+    r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+    r"(^|[;&|\s])(shutdown|poweroff|halt|reboot|init\s+[06])\b",
+    r">\s*/dev/(sd|nvme|vd|hd|xvd)[a-z0-9]*",
+]
+DANGEROUS_RE = re.compile("|".join(DANGEROUS_CMD_PATTERNS), re.I)
 
 
 def resolve_fleet_bin() -> str:
@@ -33,27 +67,116 @@ def resolve_fleet_bin() -> str:
     return str(Path.home() / ".local" / "bin" / "fleet")
 
 
+def audit_log_path() -> Path | None:
+    raw = os.environ.get("FLEET_MCP_AUDIT_LOG")
+    if raw == "":
+        return None
+    if raw:
+        return Path(raw).expanduser()
+    fleet_dir = Path(os.environ.get("FLEET_DIR", str(Path.home() / ".fleet"))).expanduser()
+    return fleet_dir / "mcp-audit.jsonl"
+
+
+def write_audit(tool: str, args: dict[str, Any], allowed: bool, ok: bool, duration_ms: float, note: str = "") -> None:
+    p = audit_log_path()
+    if p is None:
+        return
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(p.parent, 0o700)
+        safe_args = {k: (str(v)[:200] if isinstance(v, str) else v) for k, v in args.items() if k != "key"}
+        rec = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "tool": tool,
+            "policy": os.environ.get("FLEET_MCP_POLICY", "full").lower(),
+            "allowed": allowed,
+            "ok": ok,
+            "duration_ms": round(duration_ms, 1),
+            "args": safe_args,
+        }
+        if note:
+            rec["note"] = note[:200]
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+
+
+def check_policy(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
+    """Enforce optional FLEET_MCP_POLICY, FLEET_MCP_ALLOWED_NODES, and FLEET_MCP_DENY_REGEX."""
+    policy = os.environ.get("FLEET_MCP_POLICY", "full").strip().lower()
+    if policy == "readonly" and tool not in READONLY_TOOLS:
+        return False, f"Policy 'readonly' denies mutating tool '{tool}'."
+
+    if policy == "safe":
+        if tool in ("fleet_remove", "fleet_rotate_keys"):
+            return False, f"Policy 'safe' denies destructive infrastructure tool '{tool}'."
+        cmd_str = str(args.get("command") or "")
+        if cmd_str and DANGEROUS_RE.search(cmd_str):
+            return False, "Policy 'safe' blocked a potentially destructive shell command pattern."
+
+    deny_rx = os.environ.get("FLEET_MCP_DENY_REGEX", "").strip()
+    if deny_rx:
+        cmd_str = str(args.get("command") or "")
+        if cmd_str and re.search(deny_rx, cmd_str):
+            return False, "Command blocked by FLEET_MCP_DENY_REGEX policy."
+
+    allowed_nodes_raw = os.environ.get("FLEET_MCP_ALLOWED_NODES", "").strip()
+    if allowed_nodes_raw:
+        allowed = {x.strip().lower() for x in allowed_nodes_raw.split(",") if x.strip()}
+        target_field = args.get("target") or args.get("node") or ""
+        if tool == "fleet_copy" and isinstance(args.get("dest"), str) and ":" in args["dest"]:
+            target_field = args["dest"].split(":", 1)[0]
+        elif tool == "fleet_pull" and isinstance(args.get("src"), str) and ":" in args["src"]:
+            target_field = args["src"].split(":", 1)[0]
+        if target_field:
+            requested = [t.strip().lower() for t in str(target_field).split(",") if t.strip()]
+            disallowed = [t for t in requested if t not in allowed]
+            if disallowed:
+                return False, f"Target(s) {disallowed} not permitted by FLEET_MCP_ALLOWED_NODES."
+
+    return True, ""
+
+
+RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "fleet://inventory",
+        "name": "Fleet Inventory",
+        "description": "Current WireGuard + SSH fleet mesh inventory, topology, zones, and node specs (JSON).",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "fleet://status",
+        "name": "Live Fleet Status",
+        "description": "Live parallel health telemetry across all fleet nodes (JSON).",
+        "mimeType": "application/json",
+    },
+]
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "fleet_list",
-        "description": "List all servers in the WireGuard + SSH fleet mesh with mesh IPs, public IPs, aliases, tags, and hardware specs.",
+        "description": "List all servers in the WireGuard + SSH fleet mesh with mesh IPs, zones, topology, aliases, tags, and hardware specs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "tag": {"type": "string", "description": "Optional tag filter (e.g. 'build', 'gpu', 'worker')"},
-                "role": {"type": "string", "enum": ["controller", "worker"], "description": "Optional role filter"},
+                "tag": {"type": "string", "description": "Optional tag filter"},
+                "role": {"type": "string", "enum": ["controller", "relay", "worker"]},
+                "zone": {"type": "string", "description": "Optional zone/region filter"},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "fleet_status",
-        "description": "Run a parallel live health check across fleet nodes (mesh ping ms, WireGuard peers, CPU load, free RAM/disk, Docker count, tmux sessions).",
+        "description": "Run a parallel live health check across fleet nodes (mesh ping ms, WG peers, CPU load, free RAM/disk, Docker count, tmux sessions).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "targets": {"type": "string", "description": "Target selector: 'all', 'workers', 'controller', '@tag', or comma-separated node names/aliases (default: 'all')"},
-                "tag": {"type": "string", "description": "Optional tag filter"},
+                "targets": {"type": "string", "description": "Target selector: 'all', 'workers', 'relays', 'controller', '@tag', 'zone:<z>', or comma-separated nodes"},
+                "tag": {"type": "string"},
+                "zone": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Per-node timeout in seconds (default: 10)"},
             },
             "additionalProperties": False,
@@ -65,8 +188,9 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "tag": {"type": "string", "description": "Optional tag filter"},
+                "tag": {"type": "string"},
                 "role": {"type": "string", "description": "Role filter (default: 'worker'; pass '' for any role)"},
+                "zone": {"type": "string"},
                 "min_ram_gb": {"type": "number", "description": "Minimum available RAM in GiB (default: 2.0)"},
                 "min_disk_gb": {"type": "number", "description": "Minimum free disk space in GiB (default: 10.0)"},
                 "exclude": {"type": "string", "description": "Comma-separated node names/aliases to exclude"},
@@ -77,16 +201,85 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "fleet_exec",
-        "description": "Execute a shell command over the encrypted WireGuard mesh on one node, comma-separated nodes, '@tag', 'workers', or 'all' (parallel by default).",
+        "description": "Execute a shell command over the encrypted WireGuard mesh on one node, comma-separated nodes, '@tag', 'zone:<z>', 'workers', or 'all'.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Node name/alias (e.g. 'worker-1'), comma list ('worker-1,worker-2'), 'all', 'workers', 'controller', or '@tag'"},
-                "command": {"type": "string", "description": "Shell command to execute remotely"},
-                "parallel": {"type": "boolean", "description": "Run in parallel across multiple targets (default: true)"},
-                "timeout": {"type": "integer", "description": "Command timeout in seconds (default: 120)"},
+                "target": {"type": "string", "description": "Node, alias, comma list, 'all', 'workers', 'relays', '@tag', or 'zone:<z>'"},
+                "command": {"type": "string", "description": "Shell command to execute"},
+                "parallel": {"type": "boolean", "description": "Run in parallel (default: true)"},
+                "timeout": {"type": "integer", "description": "Timeout in seconds (default: 120)"},
             },
             "required": ["target", "command"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_job_start",
+        "description": "Launch a detached background job on a specific node or 'auto' (auto-picks least-loaded healthy worker). Returns immediately with job_id and pid.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Node name/alias or 'auto'"},
+                "command": {"type": "string", "description": "Long-running shell command"},
+                "name": {"type": "string", "description": "Optional custom job ID"},
+                "cwd": {"type": "string", "description": "Optional remote working directory"},
+                "tag": {"type": "string", "description": "Optional tag filter when target='auto'"},
+                "zone": {"type": "string", "description": "Optional zone filter when target='auto'"},
+            },
+            "required": ["target", "command"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_job_list",
+        "description": "List running and recent background fleet jobs across one or all nodes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "targets": {"type": "string", "description": "Optional target selector (default: 'all')"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_job_status",
+        "description": "Check live status, exit code, and recent log tail of a background job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node": {"type": "string"},
+                "job_id": {"type": "string"},
+            },
+            "required": ["node", "job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_job_logs",
+        "description": "Fetch the last N lines of stdout/stderr logs from a background fleet job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node": {"type": "string"},
+                "job_id": {"type": "string"},
+                "tail": {"type": "integer", "description": "Number of tail lines (default: 100)"},
+            },
+            "required": ["node", "job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_job_kill",
+        "description": "Terminate a running background fleet job process group.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node": {"type": "string"},
+                "job_id": {"type": "string"},
+                "signal": {"type": "string", "enum": ["TERM", "KILL", "INT"], "description": "Signal to send (default: TERM)"},
+            },
+            "required": ["node", "job_id"],
             "additionalProperties": False,
         },
     },
@@ -96,11 +289,25 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "src": {"type": "string", "description": "Local file or directory path"},
-                "dest": {"type": "string", "description": "Destination in '<target>:<remote_path>' format (e.g. 'worker-1:/tmp/' or 'workers:/tmp/job/')"},
-                "delete": {"type": "boolean", "description": "Pass --delete to rsync (default: false)"},
-                "exclude": {"type": "array", "items": {"type": "string"}, "description": "Optional rsync exclude patterns"},
-                "timeout": {"type": "integer", "description": "Timeout in seconds (default: 300)"},
+                "src": {"type": "string"},
+                "dest": {"type": "string", "description": "'<target>:<remote_path>' (e.g. 'worker-1:/tmp/' or 'workers:/tmp/')"},
+                "delete": {"type": "boolean"},
+                "exclude": {"type": "array", "items": {"type": "string"}},
+                "timeout": {"type": "integer"},
+            },
+            "required": ["src", "dest"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_pull",
+        "description": "Fast encrypted rsync pull of a file or directory from a remote mesh node.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "src": {"type": "string", "description": "'<node>:<remote_path>'"},
+                "dest": {"type": "string", "description": "Local destination path"},
+                "timeout": {"type": "integer"},
             },
             "required": ["src", "dest"],
             "additionalProperties": False,
@@ -108,35 +315,69 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "fleet_add",
-        "description": "Onboard a new server into the full N×N WireGuard + SSH mesh in one step (installs WireGuard, assigns next mesh IP, distributes keys/configs to all peers).",
+        "description": "Onboard a new server into the zero-trust WireGuard + CA-SSH mesh in one step.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Short canonical name (e.g. 'worker-4', 'gpu-1')"},
-                "target": {"type": "string", "description": "SSH target '[user@]host[:port]' (e.g. 'ubuntu@203.0.113.10:22')"},
-                "alias": {"type": "string", "description": "Optional comma-separated extra aliases"},
-                "tags": {"type": "string", "description": "Optional comma-separated tags (default: 'worker')"},
-                "role": {"type": "string", "enum": ["worker", "controller"], "description": "Node role (default: 'worker')"},
-                "key": {"type": "string", "description": "Optional bootstrap SSH private key path"},
+                "name": {"type": "string"},
+                "target": {"type": "string", "description": "'[user@]host[:port]'"},
+                "alias": {"type": "string"},
+                "tags": {"type": "string"},
+                "role": {"type": "string", "enum": ["worker", "relay", "controller"]},
+                "relay": {"type": "boolean"},
+                "nat": {"type": "boolean"},
+                "zone": {"type": "string"},
+                "key": {"type": "string"},
             },
             "required": ["name", "target"],
             "additionalProperties": False,
         },
     },
     {
-        "name": "fleet_sync",
-        "description": "Converge WireGuard full-mesh configs (zero-downtime live reload), /etc/hosts, SSH config.d, known_hosts, fleet CLI, and cross-agent skills across all nodes.",
+        "name": "fleet_remove",
+        "description": "Remove a node from the fleet mesh and optionally rotate the OpenSSH CA to immediately revoke its certificate.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "nodes": {"type": "string", "description": "Optional subset of nodes to sync (default: all)"},
+                "name": {"type": "string"},
+                "rotate_ca": {"type": "boolean", "description": "Rotate OpenSSH CA & re-sign remaining peers (default: false)"},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_sync",
+        "description": "Converge WireGuard configs (zero-downtime), CA certificates, post-quantum PSKs, /etc/hosts, SSH config.d, CLI & skills across all nodes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nodes": {"type": "string", "description": "Optional subset of nodes (default: all)"},
             },
             "additionalProperties": False,
         },
     },
     {
+        "name": "fleet_topology",
+        "description": "Inspect mesh topology peer distribution (full | hub-spoke | hybrid).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_audit",
+        "description": "Run zero-trust security, file permission, CA certificate TTL, post-quantum PSK coverage, and WireGuard topology invariant checks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "fleet_doctor",
-        "description": "Run a full N×N connectivity check from every node to every other node (WireGuard ICMP ping + passwordless SSH).",
+        "description": "Run a full N×N connectivity check from every node to every other node (WireGuard ICMP ping + CA-cert SSH).",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -167,19 +408,23 @@ def run_fleet(argv: list[str], timeout: int = 180) -> tuple[bool, str]:
     return False, combined or f"fleet exited with code {proc.returncode}"
 
 
-def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+def dispatch_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
     if name == "fleet_list":
         cmd = ["list", "--json"]
         if args.get("tag"):
             cmd += ["--tag", str(args["tag"])]
         if args.get("role"):
             cmd += ["--role", str(args["role"])]
+        if args.get("zone"):
+            cmd += ["--zone", str(args["zone"])]
         return run_fleet(cmd, timeout=30)
 
     if name == "fleet_status":
         cmd = ["status", str(args.get("targets") or "all"), "--json"]
         if args.get("tag"):
             cmd += ["--tag", str(args["tag"])]
+        if args.get("zone"):
+            cmd += ["--zone", str(args["zone"])]
         if args.get("timeout"):
             cmd += ["--timeout", str(int(args["timeout"]))]
         return run_fleet(cmd, timeout=max(30, int(args.get("timeout") or 10) + 15))
@@ -190,6 +435,8 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
             cmd += ["--tag", str(args["tag"])]
         if "role" in args and args["role"] is not None:
             cmd += ["--role", str(args["role"])]
+        if args.get("zone"):
+            cmd += ["--zone", str(args["zone"])]
         if args.get("min_ram_gb") is not None:
             cmd += ["--min-ram-gb", str(args["min_ram_gb"])]
         if args.get("min_disk_gb") is not None:
@@ -208,6 +455,38 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
         cmd += ["--", str(args["command"])]
         return run_fleet(cmd, timeout=timeout + 20)
 
+    if name == "fleet_job_start":
+        cmd = ["job", "start", str(args["target"]), "--json"]
+        if args.get("name"):
+            cmd += ["--name", str(args["name"])]
+        if args.get("cwd"):
+            cmd += ["--cwd", str(args["cwd"])]
+        if args.get("tag"):
+            cmd += ["--tag", str(args["tag"])]
+        if args.get("zone"):
+            cmd += ["--zone", str(args["zone"])]
+        cmd += ["--", str(args["command"])]
+        return run_fleet(cmd, timeout=45)
+
+    if name == "fleet_job_list":
+        cmd = ["job", "list", str(args.get("targets") or "all"), "--json"]
+        return run_fleet(cmd, timeout=30)
+
+    if name == "fleet_job_status":
+        return run_fleet(["job", "status", str(args["node"]), str(args["job_id"]), "--json"], timeout=30)
+
+    if name == "fleet_job_logs":
+        cmd = ["job", "logs", str(args["node"]), str(args["job_id"])]
+        if args.get("tail") is not None:
+            cmd += ["--tail", str(int(args["tail"]))]
+        return run_fleet(cmd, timeout=30)
+
+    if name == "fleet_job_kill":
+        cmd = ["job", "kill", str(args["node"]), str(args["job_id"]), "--json"]
+        if args.get("signal"):
+            cmd += ["--signal", str(args["signal"])]
+        return run_fleet(cmd, timeout=30)
+
     if name == "fleet_copy":
         timeout = int(args.get("timeout") or 300)
         cmd = ["copy", str(args["src"]), str(args["dest"]), "--json", "--timeout", str(timeout)]
@@ -217,6 +496,10 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
             cmd += ["--exclude", str(pat)]
         return run_fleet(cmd, timeout=timeout + 20)
 
+    if name == "fleet_pull":
+        timeout = int(args.get("timeout") or 300)
+        return run_fleet(["pull", str(args["src"]), str(args["dest"]), "--json", "--timeout", str(timeout)], timeout=timeout + 20)
+
     if name == "fleet_add":
         cmd = ["add", str(args["name"]), str(args["target"]), "--json"]
         if args.get("alias"):
@@ -225,9 +508,21 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
             cmd += ["--tags", str(args["tags"])]
         if args.get("role"):
             cmd += ["--role", str(args["role"])]
+        if args.get("relay"):
+            cmd.append("--relay")
+        if args.get("nat"):
+            cmd.append("--nat")
+        if args.get("zone"):
+            cmd += ["--zone", str(args["zone"])]
         if args.get("key"):
             cmd += ["--key", str(args["key"])]
         return run_fleet(cmd, timeout=240)
+
+    if name == "fleet_remove":
+        cmd = ["remove", str(args["name"]), "--json"]
+        if args.get("rotate_ca"):
+            cmd.append("--rotate-ca")
+        return run_fleet(cmd, timeout=180)
 
     if name == "fleet_sync":
         cmd = ["sync", "--json"]
@@ -235,10 +530,35 @@ def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
             cmd += ["--nodes", str(args["nodes"])]
         return run_fleet(cmd, timeout=180)
 
+    if name == "fleet_topology":
+        return run_fleet(["topology", "show", "--json"], timeout=30)
+
+    if name == "fleet_audit":
+        return run_fleet(["audit", "--json"], timeout=30)
+
     if name == "fleet_doctor":
         return run_fleet(["doctor", "--json"], timeout=90)
 
     return False, f"Unknown tool: {name}"
+
+
+def call_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+    t0 = time.monotonic()
+    allowed, reason = check_policy(name, args)
+    if not allowed:
+        write_audit(name, args, allowed=False, ok=False, duration_ms=(time.monotonic() - t0) * 1000.0, note=reason)
+        return False, reason
+    ok, text = dispatch_tool(name, args)
+    write_audit(name, args, allowed=True, ok=ok, duration_ms=(time.monotonic() - t0) * 1000.0)
+    return ok, text
+
+
+def read_resource(uri: str) -> tuple[bool, str]:
+    if uri == "fleet://inventory":
+        return run_fleet(["list", "--json"], timeout=30)
+    if uri == "fleet://status":
+        return run_fleet(["status", "all", "--json"], timeout=30)
+    return False, f"Unknown resource URI: {uri}"
 
 
 class StdioTransport:
@@ -303,7 +623,10 @@ def main() -> None:
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
                     "serverInfo": SERVER_INFO,
                 },
             })
@@ -323,6 +646,25 @@ def main() -> None:
                     "isError": not ok,
                 },
             })
+        elif method == "resources/list":
+            transport.write_message({"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}})
+        elif method == "resources/read":
+            uri = str(params.get("uri") or "")
+            ok, text = read_resource(uri)
+            if ok:
+                transport.write_message({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [{"uri": uri, "mimeType": "application/json", "text": text}],
+                    },
+                })
+            else:
+                transport.write_message({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": text},
+                })
         elif req_id is not None:
             transport.write_message({
                 "jsonrpc": "2.0",

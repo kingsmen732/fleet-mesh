@@ -3,35 +3,59 @@
 fleet — Zero-dependency full-mesh WireGuard + SSH cluster manager for humans
 and AI coding agents (Claude Code, Codex, Gemini CLI, Antigravity).
 
-Single source of truth: ~/.fleet/fleet.json
-Mesh overlay:           WireGuard (wg-fleet, 10.77.0.0/16) + /etc/hosts + ~/.ssh/config.d
-Dependencies:           Python 3.10+ stdlib only (plus OpenSSH, WireGuard, rsync on hosts)
+Features:
+  - Encrypted WireGuard overlay (wg-fleet, 10.77.0.0/16) with per-pair
+    post-quantum PresharedKeys (PSK) and live zero-downtime `wg syncconf`.
+  - Scalable topologies: `full` (N×N), `hub-spoke` (O(1) worker peers, 1000+ nodes),
+    and `hybrid` (full mesh per zone + inter-zone relay backbone), plus NAT/laptop
+    client peers (`--nat`, `add-client`, `export-wg`).
+  - Zero-trust SSH via controller-only OpenSSH User CA + per-node isolated keys
+    (`node_ed25519` + short-lived signed certificates), zero sshd_config edits.
+  - Load-aware `pick`, parallel & streaming `exec`, parallel encrypted `copy`/`pull`,
+    detached async `job` runner, `rotate-keys`, `audit`, `bench`, and N×N `doctor`.
+
+Dependencies: Python 3.10+ stdlib only (OpenSSH, WireGuard, rsync on Linux hosts).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 import getpass
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Any
+
+VERSION = "2.0.0"
 
 HOME = Path.home()
 FLEET_DIR = Path(os.environ.get("FLEET_DIR", str(HOME / ".fleet"))).expanduser()
 CONFIG_PATH = FLEET_DIR / "fleet.json"
 KEYS_DIR = FLEET_DIR / "keys"
-FLEET_KEY = KEYS_DIR / "fleet_ed25519"
-FLEET_PUB = KEYS_DIR / "fleet_ed25519.pub"
+CA_DIR = FLEET_DIR / "ca"
+CA_KEY = CA_DIR / "fleet_ca"
+CA_PUB = CA_DIR / "fleet_ca.pub"
+CA_SERIAL = CA_DIR / "serial"
+NODE_KEY = KEYS_DIR / "node_ed25519"
+NODE_PUB = KEYS_DIR / "node_ed25519.pub"
+NODE_CERT = KEYS_DIR / "node_ed25519-cert.pub"
+LEGACY_FLEET_KEY = KEYS_DIR / "fleet_ed25519"
+PSKS_PATH = KEYS_DIR / "psks.json"
 LOCAL_BIN = HOME / ".local" / "bin"
 SKILL_SRC = HOME / ".agents" / "skills" / "fleet-mesh"
 
@@ -41,9 +65,14 @@ DEFAULT_DOMAIN = "fleet"
 DEFAULT_WG_PORT = 51820
 DEFAULT_SSH_PORT = 22
 DEFAULT_SSH_USER = getpass.getuser()
+DEFAULT_CERT_TTL = "30d"
+DEFAULT_TOPOLOGY = "full"
+VALID_TOPOLOGIES = ("full", "hub-spoke", "hybrid")
 
 HOSTS_BEGIN = "# BEGIN FLEET-MESH (managed by fleet sync)"
 HOSTS_END = "# END FLEET-MESH"
+CA_AUTH_BEGIN = "# BEGIN FLEET-CA (managed by fleet sync)"
+CA_AUTH_END = "# END FLEET-CA"
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -75,41 +104,253 @@ def run_local(
 
 
 def ensure_dirs() -> None:
-    FLEET_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(FLEET_DIR, 0o700)
-    KEYS_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(KEYS_DIR, 0o700)
+    for d in (FLEET_DIR, KEYS_DIR, CA_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
 
 
-def ensure_fleet_ssh_key() -> tuple[Path, str]:
+# ---------------------------------------------------------------------------
+# Zero-Trust OpenSSH CA, Per-Node Keys & Post-Quantum WireGuard PSKs
+# ---------------------------------------------------------------------------
+
+
+def ensure_ca_key(*, rotate: bool = False) -> tuple[Path, str]:
+    """Ensure the controller-only OpenSSH User CA exists (NEVER copied to workers)."""
     ensure_dirs()
-    if not FLEET_KEY.exists():
+    if rotate:
+        for p in (CA_KEY, CA_PUB):
+            if p.exists():
+                p.unlink()
+    if not CA_KEY.exists():
         run_local(
             [
                 "ssh-keygen",
+                "-q",
                 "-t",
                 "ed25519",
                 "-N",
                 "",
                 "-C",
-                f"fleet-mesh@{socket.gethostname()}",
+                f"fleet-ca@{socket.gethostname()}",
                 "-f",
-                str(FLEET_KEY),
+                str(CA_KEY),
             ],
             check=True,
         )
-    os.chmod(FLEET_KEY, 0o600)
-    if not FLEET_PUB.exists():
-        pub = run_local(["ssh-keygen", "-y", "-f", str(FLEET_KEY)], check=True).stdout.strip()
-        FLEET_PUB.write_text(pub + "\n")
-    os.chmod(FLEET_PUB, 0o644)
-    return FLEET_KEY, FLEET_PUB.read_text().strip()
+    os.chmod(CA_KEY, 0o600)
+    if not CA_PUB.exists():
+        pub = run_local(["ssh-keygen", "-y", "-f", str(CA_KEY)], check=True).stdout.strip()
+        CA_PUB.write_text(pub + "\n")
+    os.chmod(CA_PUB, 0o644)
+    return CA_KEY, CA_PUB.read_text().strip()
+
+
+def next_ca_serial() -> int:
+    ensure_dirs()
+    cur = 0
+    if CA_SERIAL.exists():
+        try:
+            cur = int(CA_SERIAL.read_text().strip())
+        except ValueError:
+            cur = 0
+    nxt = cur + 1
+    CA_SERIAL.write_text(f"{nxt}\n")
+    os.chmod(CA_SERIAL, 0o600)
+    return nxt
+
+
+def ensure_local_node_ssh_key(*, rotate: bool = False) -> tuple[Path, str]:
+    """Ensure this host's unique per-node SSH keypair exists (private key never leaves host)."""
+    ensure_dirs()
+    if rotate:
+        for p in (NODE_KEY, NODE_PUB, NODE_CERT):
+            if p.exists():
+                p.unlink()
+    if not NODE_KEY.exists():
+        run_local(
+            [
+                "ssh-keygen",
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                f"fleet-node@{socket.gethostname()}",
+                "-f",
+                str(NODE_KEY),
+            ],
+            check=True,
+        )
+    os.chmod(NODE_KEY, 0o600)
+    if not NODE_PUB.exists():
+        pub = run_local(["ssh-keygen", "-y", "-f", str(NODE_KEY)], check=True).stdout.strip()
+        NODE_PUB.write_text(pub + "\n")
+    os.chmod(NODE_PUB, 0o644)
+    return NODE_KEY, NODE_PUB.read_text().strip()
+
+
+def sign_node_certificate(
+    node_name: str,
+    node_pubkey: str,
+    principals: list[str],
+    *,
+    ttl: str = DEFAULT_CERT_TTL,
+    ca_key_path: Path | None = None,
+) -> dict[str, Any]:
+    """Sign a node's SSH public key with the controller's OpenSSH User CA."""
+    ca_path = ca_key_path or CA_KEY
+    if not ca_path.exists():
+        ensure_ca_key()
+        ca_path = CA_KEY
+    serial = next_ca_serial()
+    uniq_principals = sorted({p.strip() for p in principals if p and p.strip()}) or [DEFAULT_SSH_USER]
+    with tempfile.TemporaryDirectory(prefix="fleet-sign-") as tmp:
+        pub_f = Path(tmp) / "node.pub"
+        cert_f = Path(tmp) / "node-cert.pub"
+        pub_f.write_text(node_pubkey.strip() + "\n")
+        run_local(
+            [
+                "ssh-keygen",
+                "-q",
+                "-s",
+                str(ca_path),
+                "-I",
+                f"fleet:{node_name}",
+                "-n",
+                ",".join(uniq_principals),
+                "-V",
+                f"-5m:+{ttl}",
+                "-z",
+                str(serial),
+                str(pub_f),
+            ],
+            check=True,
+        )
+        cert_text = cert_f.read_text().strip()
+        info = inspect_certificate(cert_f)
+    return {
+        "cert": cert_text,
+        "serial": serial,
+        "principals": uniq_principals,
+        "valid_to": info.get("valid_to"),
+        "days_left": info.get("days_left"),
+    }
+
+
+def inspect_certificate(cert_path: Path) -> dict[str, Any]:
+    """Inspect an OpenSSH user certificate via `ssh-keygen -L -f`."""
+    if not cert_path.exists():
+        return {"exists": False}
+    p = run_local(["ssh-keygen", "-L", "-f", str(cert_path)], timeout=10)
+    if p.returncode != 0:
+        return {"exists": True, "valid": False, "error": p.stderr.strip()}
+    out = p.stdout
+    res: dict[str, Any] = {"exists": True, "valid": True}
+    m = re.search(r'Key ID:\s*"([^"]+)"', out)
+    if m:
+        res["key_id"] = m.group(1)
+    m = re.search(r"Serial:\s*(\d+)", out)
+    if m:
+        res["serial"] = int(m.group(1))
+    m = re.search(r"Valid:\s*from\s+(\S+)\s+to\s+(\S+)", out)
+    if m:
+        res["valid_from"] = m.group(1)
+        res["valid_to"] = m.group(2)
+        try:
+            dt_to = datetime.fromisoformat(m.group(2)).replace(tzinfo=timezone.utc)
+            delta = (dt_to - datetime.now(timezone.utc)).total_seconds() / 86400.0
+            res["days_left"] = round(delta, 2)
+            res["expired"] = delta <= 0
+        except Exception:
+            pass
+    m = re.search(r"Signing CA:\s*\S+\s+(\S+)", out)
+    if m:
+        res["ca_fingerprint"] = m.group(1)
+    return res
+
+
+def pair_key(a: str, b: str) -> str:
+    x, y = sorted((a, b))
+    return f"{x}|{y}"
+
+
+def generate_wg_psk() -> str:
+    """Generate a 256-bit WireGuard PresharedKey (RFC-standard base64, matches `wg genpsk`)."""
+    return base64.b64encode(os.urandom(32)).decode("ascii")
+
+
+def load_psks() -> dict[str, str]:
+    if not PSKS_PATH.exists():
+        return {}
+    try:
+        return json.loads(PSKS_PATH.read_text())
+    except Exception:
+        return {}
+
+
+def save_psks(psks: dict[str, str]) -> None:
+    ensure_dirs()
+    tmp = PSKS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(psks, indent=2, sort_keys=True) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(PSKS_PATH)
+
+
+def ensure_all_pair_psks(cfg: dict[str, Any], *, rotate: bool = False) -> dict[str, str]:
+    """Ensure every unordered pair of nodes has a unique 256-bit post-quantum WireGuard PSK."""
+    psks = {} if rotate else load_psks()
+    names = sorted(n["name"] for n in cfg.get("nodes", []))
+    valid_pairs: set[str] = set()
+    changed = rotate
+    for i, a in enumerate(names):
+        for b in names[i + 1 :]:
+            pk = pair_key(a, b)
+            valid_pairs.add(pk)
+            if pk not in psks:
+                psks[pk] = generate_wg_psk()
+                changed = True
+    # Prune PSKs for removed nodes
+    for stale in [k for k in psks if k not in valid_pairs]:
+        del psks[stale]
+        changed = True
+    if changed or not PSKS_PATH.exists():
+        save_psks(psks)
+    return psks
+
+
+def psks_for_node(psks: dict[str, str], node_name: str) -> dict[str, str]:
+    """Return ONLY the peer PSKs belonging to `node_name` ({peer_name: psk})."""
+    out: dict[str, str] = {}
+    for pk, val in psks.items():
+        if "|" not in pk:
+            continue
+        a, b = pk.split("|", 1)
+        if a == node_name:
+            out[b] = val
+        elif b == node_name:
+            out[a] = val
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Inventory, Node Lookup & Network Topology Math
+# ---------------------------------------------------------------------------
 
 
 def load_config() -> dict[str, Any]:
     if not CONFIG_PATH.exists():
         die(f"Fleet config not found at {CONFIG_PATH}. Run 'fleet init' or 'fleet add' first.")
-    return json.loads(CONFIG_PATH.read_text())
+    cfg = json.loads(CONFIG_PATH.read_text())
+    cfg.setdefault("mesh", {})
+    cfg["mesh"].setdefault("interface", DEFAULT_IFACE)
+    cfg["mesh"].setdefault("subnet", DEFAULT_SUBNET)
+    cfg["mesh"].setdefault("domain", DEFAULT_DOMAIN)
+    cfg["mesh"].setdefault("wg_port", DEFAULT_WG_PORT)
+    cfg["mesh"].setdefault("topology", DEFAULT_TOPOLOGY)
+    cfg["mesh"].setdefault("cert_ttl", DEFAULT_CERT_TTL)
+    cfg["mesh"].setdefault("preshared_keys", True)
+    return cfg
 
 
 def save_config(cfg: dict[str, Any]) -> None:
@@ -132,7 +373,6 @@ def local_ips() -> set[str]:
 
 
 def detect_primary_ip() -> str:
-    """Detect the primary non-loopback IPv4 address via the default route."""
     p = run_local(["ip", "-4", "route", "get", "1.1.1.1"])
     if p.returncode == 0:
         m = re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", p.stdout)
@@ -150,7 +390,7 @@ def local_hostname() -> str:
 
 def is_local_node(node: dict[str, Any], cached_ips: set[str] | None = None) -> bool:
     ips = cached_ips if cached_ips is not None else local_ips()
-    if node.get("public_ip") in ips or node.get("mesh_ip") in ips:
+    if (node.get("public_ip") and node["public_ip"] in ips) or (node.get("mesh_ip") and node["mesh_ip"] in ips):
         return True
     hn = local_hostname()
     if hn and (hn == node.get("hostname") or hn == node.get("name")):
@@ -159,8 +399,13 @@ def is_local_node(node: dict[str, Any], cached_ips: set[str] | None = None) -> b
 
 
 def mesh_iface_up(iface: str = DEFAULT_IFACE) -> bool:
-    p = run_local(["ip", "link", "show", iface])
-    return p.returncode == 0
+    return run_local(["ip", "link", "show", iface]).returncode == 0
+
+
+def is_relay_node(node: dict[str, Any]) -> bool:
+    if node.get("nat"):
+        return False
+    return bool(node.get("relay") or node.get("role") in ("controller", "relay"))
 
 
 def find_node(cfg: dict[str, Any], ident: str) -> dict[str, Any] | None:
@@ -176,6 +421,7 @@ def find_node(cfg: dict[str, Any], ident: str) -> dict[str, Any] | None:
             n.get("public_ip", "").lower(),
         }
         names.update(a.lower() for a in n.get("aliases", []))
+        names.discard("")
         if key in names:
             return n
     return None
@@ -186,6 +432,7 @@ def resolve_targets(
     spec: str,
     tag: str | None = None,
     role: str | None = None,
+    zone: str | None = None,
 ) -> list[dict[str, Any]]:
     nodes = cfg.get("nodes", [])
     selected: list[dict[str, Any]] = []
@@ -203,16 +450,25 @@ def resolve_targets(
                 add_node(n)
         elif low == "workers":
             for n in nodes:
-                if n.get("role", "worker") != "controller":
+                if n.get("role", "worker") == "worker":
                     add_node(n)
         elif low in ("controller", "controllers"):
             for n in nodes:
                 if n.get("role") == "controller":
                     add_node(n)
+        elif low in ("relay", "relays"):
+            for n in nodes:
+                if is_relay_node(n):
+                    add_node(n)
         elif low.startswith("@"):
             wanted_tag = low[1:]
             for n in nodes:
                 if wanted_tag in [t.lower() for t in n.get("tags", [])]:
+                    add_node(n)
+        elif low.startswith("zone:"):
+            wanted_zone = low.split(":", 1)[1]
+            for n in nodes:
+                if str(n.get("zone", "default")).lower() == wanted_zone:
                     add_node(n)
         else:
             n = find_node(cfg, tok)
@@ -226,34 +482,322 @@ def resolve_targets(
     if role:
         rl = role.lower()
         selected = [n for n in selected if n.get("role", "worker").lower() == rl]
+    if zone:
+        zl = zone.lower()
+        selected = [n for n in selected if str(n.get("zone", "default")).lower() == zl]
     return selected
 
 
-def candidate_keys(node: dict[str, Any] | None = None, extra_key: str | None = None) -> list[str]:
-    raw: list[str] = []
-    if extra_key:
-        raw.append(extra_key)
-    if FLEET_KEY.exists():
-        raw.append(str(FLEET_KEY))
-    if node and node.get("bootstrap_key"):
-        raw.append(node["bootstrap_key"])
-    raw.extend([
-        str(HOME / ".ssh" / "id_ed25519"),
-        str(HOME / ".ssh" / "id_ecdsa"),
-        str(HOME / ".ssh" / "id_rsa"),
+def get_relays(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    relays = [n for n in cfg.get("nodes", []) if is_relay_node(n)]
+    if relays:
+        return relays
+    non_nat = [n for n in cfg.get("nodes", []) if not n.get("nat")]
+    return non_nat[:1]
+
+
+def primary_relay_for(cfg: dict[str, Any], node: dict[str, Any]) -> dict[str, Any] | None:
+    relays = get_relays(cfg)
+    if not relays:
+        return None
+    nz = node.get("zone", "default")
+    for r in relays:
+        if r["name"] != node["name"] and r.get("zone", "default") == nz:
+            return r
+    for r in relays:
+        if r["name"] != node["name"]:
+            return r
+    return relays[0]
+
+
+def select_wg_peers(cfg: dict[str, Any], self_node: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    Compute exact WireGuard [Peer] entries for `self_node` with ZERO duplicate CIDRs.
+
+    Returns list of dicts: {peer, allowed_ips: list[str], include_endpoint: bool}.
+    Supports:
+      - `full`: direct N×N mesh among public nodes; NAT nodes route via relays.
+      - `hub-spoke`: O(1) peers on workers (only relays), O(N) on relays — 1000+ node ready.
+      - `hybrid`: full mesh within each `zone`, relays bridge across zones & NAT peers.
+    """
+    topology = cfg.get("mesh", {}).get("topology", DEFAULT_TOPOLOGY)
+    subnet = cfg.get("mesh", {}).get("subnet", DEFAULT_SUBNET)
+    nodes = [n for n in cfg.get("nodes", []) if n.get("wg_pubkey")]
+    relays = get_relays(cfg)
+    relay_names = {r["name"] for r in relays}
+    self_name = self_node["name"]
+    self_nat = bool(self_node.get("nat"))
+    self_relay = self_name in relay_names
+    self_zone = self_node.get("zone", "default")
+    prim_relay = primary_relay_for(cfg, self_node)
+
+    entries: list[dict[str, Any]] = []
+
+    def add_entry(peer: dict[str, Any], cidrs: list[str], include_ep: bool) -> None:
+        if peer["name"] == self_name or not peer.get("wg_pubkey"):
+            return
+        ep_ok = include_ep and not peer.get("nat") and bool(peer.get("public_ip"))
+        entries.append({"peer": peer, "allowed_ips": cidrs, "include_endpoint": ep_ok})
+
+    # NAT / client node: route all mesh traffic through its relay(s)
+    if self_nat:
+        if not relays:
+            return []
+        ordered_relays = ([prim_relay] if prim_relay else []) + [
+            r for r in relays if not prim_relay or r["name"] != prim_relay["name"]
+        ]
+        for idx, r in enumerate(ordered_relays):
+            cidrs = [subnet] if idx == 0 else [f"{r['mesh_ip']}/32"]
+            add_entry(r, cidrs, True)
+        return entries
+
+    if topology == "hub-spoke":
+        if self_relay:
+            # Hub/relay connects to every other node (direct /32; NAT peers omit Endpoint)
+            for p in nodes:
+                if p["name"] == self_name:
+                    continue
+                add_entry(p, [f"{p['mesh_ip']}/32"], not p.get("nat"))
+        else:
+            ordered_relays = ([prim_relay] if prim_relay else []) + [
+                r for r in relays if not prim_relay or r["name"] != prim_relay["name"]
+            ]
+            for idx, r in enumerate(ordered_relays):
+                cidrs = [subnet] if idx == 0 else [f"{r['mesh_ip']}/32"]
+                add_entry(r, cidrs, True)
+        return entries
+
+    if topology == "hybrid":
+        if self_relay:
+            # Determine which zones each remote relay represents
+            zone_members: dict[str, list[dict[str, Any]]] = {}
+            for p in nodes:
+                zone_members.setdefault(p.get("zone", "default"), []).append(p)
+            # Connect directly to all nodes in our zone
+            covered_zones = {self_zone}
+            for p in zone_members.get(self_zone, []):
+                if p["name"] == self_name:
+                    continue
+                add_entry(p, [f"{p['mesh_ip']}/32"], not p.get("nat"))
+            # Connect to relays in other zones, routing each remote zone via its first relay
+            remote_relays = [r for r in relays if r["name"] != self_name and r.get("zone", "default") != self_zone]
+            routed_zones: set[str] = set()
+            for rr in remote_relays:
+                rz = rr.get("zone", "default")
+                cidrs = [f"{rr['mesh_ip']}/32"]
+                if rz not in routed_zones:
+                    routed_zones.add(rz)
+                    covered_zones.add(rz)
+                    for member in zone_members.get(rz, []):
+                        if member["name"] != rr["name"]:
+                            cidrs.append(f"{member['mesh_ip']}/32")
+                add_entry(rr, cidrs, True)
+            # Any zone with NO relay of its own connects directly to this relay
+            for z, members in zone_members.items():
+                if z in covered_zones:
+                    continue
+                for member in members:
+                    add_entry(member, [f"{member['mesh_ip']}/32"], not member.get("nat"))
+        else:
+            # Non-relay public node: direct to same-zone public peers, primary relay carries whole subnet
+            for p in nodes:
+                if p["name"] == self_name:
+                    continue
+                if prim_relay and p["name"] == prim_relay["name"]:
+                    add_entry(p, [subnet], True)
+                elif not p.get("nat") and p.get("zone", "default") == self_zone:
+                    add_entry(p, [f"{p['mesh_ip']}/32"], True)
+        return entries
+
+    # Default: `full` topology
+    nat_peers = [p for p in nodes if p.get("nat") and p["name"] != self_name]
+    if self_relay:
+        for p in nodes:
+            if p["name"] == self_name:
+                continue
+            add_entry(p, [f"{p['mesh_ip']}/32"], not p.get("nat"))
+    else:
+        for p in nodes:
+            if p["name"] == self_name or p.get("nat"):
+                continue
+            cidrs = [f"{p['mesh_ip']}/32"]
+            if prim_relay and p["name"] == prim_relay["name"] and nat_peers:
+                cidrs.extend(f"{np['mesh_ip']}/32" for np in nat_peers)
+            add_entry(p, cidrs, True)
+    return entries
+
+
+def needs_relay_forwarding(cfg: dict[str, Any], self_node: dict[str, Any]) -> bool:
+    if not is_relay_node(self_node):
+        return False
+    topo = cfg.get("mesh", {}).get("topology", DEFAULT_TOPOLOGY)
+    has_nat = any(n.get("nat") for n in cfg.get("nodes", []))
+    return topo in ("hub-spoke", "hybrid") or has_nat
+
+
+def render_wg_config(
+    cfg: dict[str, Any],
+    self_node: dict[str, Any],
+    *,
+    peer_psks: dict[str, str] | None = None,
+    private_key_placeholder: str = "__WG_PRIVATE_KEY__",
+) -> str:
+    subnet = ipaddress.ip_network(cfg.get("mesh", {}).get("subnet", DEFAULT_SUBNET))
+    prefixlen = subnet.prefixlen
+    iface = cfg.get("mesh", {}).get("interface", DEFAULT_IFACE)
+    wg_port = int(self_node.get("wg_port", cfg.get("mesh", {}).get("wg_port", DEFAULT_WG_PORT)))
+    lines = [
+        f"# Managed by `fleet sync` (topology={cfg['mesh'].get('topology', DEFAULT_TOPOLOGY)})",
+        "[Interface]",
+        f"Address = {self_node['mesh_ip']}/{prefixlen}",
+    ]
+    if not self_node.get("nat"):
+        lines.append(f"ListenPort = {wg_port}")
+    lines.extend([
+        f"PrivateKey = {private_key_placeholder}",
+        "MTU = 1420",
     ])
-    out: list[str] = []
-    seen: set[str] = set()
-    for r in raw:
-        p = str(Path(r).expanduser())
-        if p not in seen and Path(p).is_file():
-            seen.add(p)
-            out.append(p)
+    if needs_relay_forwarding(cfg, self_node):
+        lines.extend([
+            f"PostUp = sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true; iptables -C FORWARD -i {iface} -o {iface} -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i {iface} -o {iface} -j ACCEPT",
+            f"PostDown = iptables -D FORWARD -i {iface} -o {iface} -j ACCEPT 2>/dev/null || true",
+        ])
+    lines.append("")
+
+    for entry in select_wg_peers(cfg, self_node):
+        peer = entry["peer"]
+        p_port = int(peer.get("wg_port", cfg.get("mesh", {}).get("wg_port", DEFAULT_WG_PORT)))
+        lines.extend([
+            f"# {peer['name']} ({peer.get('hostname', '')})",
+            "[Peer]",
+            f"PublicKey = {peer['wg_pubkey']}",
+        ])
+        if peer_psks and peer["name"] in peer_psks:
+            lines.append(f"PresharedKey = {peer_psks[peer['name']]}")
+        lines.append(f"AllowedIPs = {', '.join(entry['allowed_ips'])}")
+        if entry["include_endpoint"]:
+            lines.append(f"Endpoint = {peer['public_ip']}:{p_port}")
+        lines.extend([
+            "PersistentKeepalive = 25",
+            "",
+        ])
+    return "\n".join(lines)
+
+
+def render_hosts_block(cfg: dict[str, Any]) -> str:
+    domain = cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN)
+    lines = [HOSTS_BEGIN]
+    for n in cfg["nodes"]:
+        names: list[str] = []
+        for cand in [n["name"], f"{n['name']}.{domain}", n.get("hostname", "")] + list(n.get("aliases", [])):
+            c = cand.strip()
+            if c and c not in names:
+                names.append(c)
+                if "." not in c and f"{c}.{domain}" not in names:
+                    names.append(f"{c}.{domain}")
+        lines.append(f"{n['mesh_ip']:<16} {' '.join(names)}")
+    lines.append(HOSTS_END)
+    return "\n".join(lines) + "\n"
+
+
+def render_ssh_config(cfg: dict[str, Any], *, use_ca_cert: bool = True) -> str:
+    domain = cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN)
+    key_path = "~/.fleet/keys/node_ed25519" if use_ca_cert else cfg.get("mesh", {}).get("ssh_key_path", "~/.fleet/keys/fleet_ed25519")
+    cert_line = "    CertificateFile ~/.fleet/keys/node_ed25519-cert.pub" if use_ca_cert else ""
+    lines = [
+        "# Managed by `fleet sync` — do not edit manually.",
+        "# Re-generate via: fleet sync",
+        "",
+    ]
+    for n in cfg["nodes"]:
+        user = n.get("ssh_user", DEFAULT_SSH_USER)
+        port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
+        patterns: list[str] = []
+        for cand in [n["name"], f"{n['name']}.{domain}", n.get("hostname", "")] + list(n.get("aliases", [])):
+            c = cand.strip()
+            if c and c not in patterns:
+                patterns.append(c)
+                if "." not in c and f"{c}.{domain}" not in patterns:
+                    patterns.append(f"{c}.{domain}")
+        block = [
+            f"Host {' '.join(patterns)}",
+            f"    HostName {n['mesh_ip']}",
+            f"    Port {port}",
+            f"    User {user}",
+            f"    IdentityFile {key_path}",
+        ]
+        if cert_line:
+            block.append(cert_line)
+        block.extend([
+            "    IdentitiesOnly yes",
+            "    ControlMaster auto",
+            "    ControlPath ~/.ssh/cm-%r@%h:%p",
+            "    ControlPersist 10m",
+            "    ServerAliveInterval 30",
+            "    ServerAliveCountMax 6",
+            "    ConnectTimeout 10",
+            "    StrictHostKeyChecking accept-new",
+            "",
+        ])
+        lines.extend(block)
+        if n.get("public_ip") and not n.get("nat"):
+            pub_block = [
+                f"Host {n['name']}-pub",
+                f"    HostName {n['public_ip']}",
+                f"    Port {port}",
+                f"    User {user}",
+                f"    IdentityFile {key_path}",
+            ]
+            if cert_line:
+                pub_block.append(cert_line)
+            pub_block.extend([
+                "    IdentitiesOnly yes",
+                "    ServerAliveInterval 30",
+                "    ServerAliveCountMax 6",
+                "    ConnectTimeout 10",
+                "    StrictHostKeyChecking accept-new",
+                "",
+            ])
+            lines.extend(pub_block)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# SSH Transport Helpers
+# ---------------------------------------------------------------------------
+
+
+def candidate_keys(node: dict[str, Any] | None = None, extra_key: str | None = None) -> list[tuple[str, str | None]]:
+    """Return ordered list of (identity_file, optional_cert_file) pairs."""
+    raw: list[tuple[str, str | None]] = []
+    if extra_key:
+        raw.append((extra_key, None))
+    if NODE_KEY.exists():
+        raw.append((str(NODE_KEY), str(NODE_CERT) if NODE_CERT.exists() else None))
+    if LEGACY_FLEET_KEY.exists():
+        raw.append((str(LEGACY_FLEET_KEY), None))
+    if node and node.get("bootstrap_key"):
+        raw.append((node["bootstrap_key"], None))
+    for default_k in (HOME / ".ssh" / "id_ed25519", HOME / ".ssh" / "id_ecdsa", HOME / ".ssh" / "id_rsa"):
+        raw.append((str(default_k), None))
+
+    out: list[tuple[str, str | None]] = []
+    seen: set[tuple[str, str | None]] = set()
+    for kp, cp in raw:
+        p = str(Path(kp).expanduser())
+        c = str(Path(cp).expanduser()) if cp else None
+        if c and not Path(c).is_file():
+            c = None
+        if Path(p).is_file() and (p, c) not in seen:
+            seen.add((p, c))
+            out.append((p, c))
     return out
 
 
 def pick_ssh_host(cfg: dict[str, Any], node: dict[str, Any], via: str = "auto") -> str:
     iface = cfg.get("mesh", {}).get("interface", DEFAULT_IFACE)
+    if node.get("nat") or not node.get("public_ip"):
+        return node["mesh_ip"]
     if via == "public":
         return node["public_ip"]
     if via == "mesh":
@@ -268,6 +812,7 @@ def ssh_base_cmd(
     user: str,
     port: int,
     key_path: str | None = None,
+    cert_path: str | None = None,
     *,
     timeout: int = 10,
     multiplex: bool = True,
@@ -300,6 +845,8 @@ def ssh_base_cmd(
         cmd.extend(["-o", "ControlMaster=no"])
     if key_path:
         cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
+    if cert_path:
+        cmd.extend(["-o", f"CertificateFile={cert_path}"])
     cmd.append(f"{user}@{host}")
     return cmd
 
@@ -321,18 +868,19 @@ def ssh_run(
     user = node.get("ssh_user", DEFAULT_SSH_USER)
     port = int(node.get("ssh_port", DEFAULT_SSH_PORT))
     hosts_to_try = [pick_ssh_host(cfg, node, via)]
-    if via == "auto" and node["public_ip"] not in hosts_to_try:
+    if via == "auto" and node.get("public_ip") and not node.get("nat") and node["public_ip"] not in hosts_to_try:
         hosts_to_try.append(node["public_ip"])
 
-    keys = candidate_keys(node, extra_key)
+    keys = candidate_keys(node, extra_key) or [(None, None)]
     last_proc: subprocess.CompletedProcess[str] | None = None
     for host in hosts_to_try:
-        for key in keys or [None]:
+        for key, cert in keys:
             cmd = ssh_base_cmd(
                 host,
                 user,
                 port,
                 key,
+                cert,
                 timeout=min(10, timeout),
                 multiplex=(via != "public"),
             ) + [remote_cmd]
@@ -358,7 +906,11 @@ def next_mesh_ip(cfg: dict[str, Any]) -> str:
     return ""
 
 
-def parse_target_uri(uri: str, default_user: str = DEFAULT_SSH_USER, default_port: int = DEFAULT_SSH_PORT) -> tuple[str, str, int]:
+def parse_target_uri(
+    uri: str,
+    default_user: str = DEFAULT_SSH_USER,
+    default_port: int = DEFAULT_SSH_PORT,
+) -> tuple[str, str, int]:
     """Parse [ssh://][user@]host[:port] -> (user, host, port)."""
     user = default_user
     port = default_port
@@ -375,26 +927,58 @@ def parse_target_uri(uri: str, default_user: str = DEFAULT_SSH_USER, default_por
     return user, host.strip("[]"), port
 
 
+# ---------------------------------------------------------------------------
+# Node Bootstrap, Sync & Agent Registration
+# ---------------------------------------------------------------------------
+
+
 def probe_and_bootstrap_node(
     user: str,
     host: str,
     port: int,
     extra_key: str | None,
-    fleet_pub: str,
+    ca_pub: str,
     *,
     iface: str = DEFAULT_IFACE,
     is_local: bool = False,
+    rotate_wg: bool = False,
+    rotate_ssh: bool = False,
 ) -> dict[str, Any]:
-    """Install wireguard-tools/rsync if missing, authorize fleet key, generate WG keypair, probe hardware."""
+    """Install wireguard-tools/rsync, trust controller CA, generate per-node WG + SSH keys on-host, probe specs."""
     script = f"""set -euo pipefail
 mkdir -p "$HOME/.ssh" "$HOME/.ssh/config.d" "$HOME/.fleet/keys" "$HOME/.local/bin"
 chmod 700 "$HOME/.ssh" "$HOME/.fleet" "$HOME/.fleet/keys"
 touch "$HOME/.ssh/authorized_keys" "$HOME/.ssh/known_hosts"
 chmod 600 "$HOME/.ssh/authorized_keys"
-FLEET_PUB={shlex.quote(fleet_pub)}
-if ! grep -Fqx "$FLEET_PUB" "$HOME/.ssh/authorized_keys"; then
-  printf '%s\\n' "$FLEET_PUB" >> "$HOME/.ssh/authorized_keys"
+
+# Generate unique per-node SSH keypair on-host (private key never leaves host)
+NODE_KEY="$HOME/.fleet/keys/node_ed25519"
+if [ "{1 if rotate_ssh else 0}" = "1" ]; then
+  rm -f "$NODE_KEY" "$NODE_KEY.pub" "$NODE_KEY-cert.pub"
 fi
+if [ ! -s "$NODE_KEY" ]; then
+  ssh-keygen -q -t ed25519 -N "" -C "fleet-node@$(hostname)" -f "$NODE_KEY"
+fi
+chmod 600 "$NODE_KEY"
+NODE_PUB=$(ssh-keygen -y -f "$NODE_KEY")
+printf '%s\\n' "$NODE_PUB" > "$NODE_KEY.pub"
+chmod 644 "$NODE_KEY.pub"
+
+# Trust controller OpenSSH User CA in authorized_keys (no sshd_config edits required)
+python3 - {shlex.quote(ca_pub)} {shlex.quote(user)} <<'PY'
+import os, pathlib, re, sys
+ca_pub, ssh_user = sys.argv[1].strip(), sys.argv[2].strip()
+auth_p = pathlib.Path.home() / ".ssh" / "authorized_keys"
+txt = auth_p.read_text() if auth_p.exists() else ""
+begin, end = "# BEGIN FLEET-CA (managed by fleet sync)", "# END FLEET-CA"
+pat = re.compile(re.escape(begin) + r".*?" + re.escape(end) + r"\\n?", re.S)
+cleaned = pat.sub("", txt).rstrip("\\n")
+block = f'{{begin}}\\ncert-authority,principals="{{ssh_user}}" {{ca_pub}}\\n{{end}}\\n'
+new_txt = (cleaned + "\\n\\n" if cleaned else "") + block
+auth_p.write_text(new_txt)
+os.chmod(auth_p, 0o600)
+PY
+
 if ! command -v wg >/dev/null 2>&1 || ! command -v rsync >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
     sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq
@@ -410,10 +994,11 @@ if ! command -v wg >/dev/null 2>&1 || ! command -v rsync >/dev/null 2>&1; then
     exit 1
   fi
 fi
+
 sudo -n mkdir -p /etc/wireguard
 sudo -n chmod 700 /etc/wireguard
 KEY_FILE=/etc/wireguard/{shlex.quote(iface)}.key
-if ! sudo -n test -s "$KEY_FILE"; then
+if [ "{1 if rotate_wg else 0}" = "1" ] || ! sudo -n test -s "$KEY_FILE"; then
   sudo -n sh -c "umask 077 && wg genkey > $KEY_FILE"
 fi
 WG_PUB=$(sudo -n cat "$KEY_FILE" | wg pubkey)
@@ -423,29 +1008,30 @@ RAM_GB=$(awk '/MemTotal/{{printf "%.1f", $2/1048576}}' /proc/meminfo)
 DISK_GB=$(df -BG / | awk 'NR==2{{gsub(/G/,"",$2); print $2}}')
 ARCH=$(uname -m)
 OS_NAME=$(. /etc/os-release 2>/dev/null && echo "${{PRETTY_NAME:-linux}}" || uname -s)
-python3 - "$WG_PUB" "$HN" "$CPUS" "$RAM_GB" "$DISK_GB" "$ARCH" "$OS_NAME" <<'PY'
+python3 - "$WG_PUB" "$NODE_PUB" "$HN" "$CPUS" "$RAM_GB" "$DISK_GB" "$ARCH" "$OS_NAME" <<'PY'
 import json, sys
 print("FLEET_PROBE_JSON:" + json.dumps({{
     "wg_pubkey": sys.argv[1],
-    "hostname": sys.argv[2],
+    "ssh_pubkey": sys.argv[2],
+    "hostname": sys.argv[3],
     "specs": {{
-        "cpus": int(sys.argv[3]),
-        "ram_gb": float(sys.argv[4]),
-        "disk_gb": int(sys.argv[5]),
-        "arch": sys.argv[6],
-        "os": sys.argv[7],
+        "cpus": int(sys.argv[4]),
+        "ram_gb": float(sys.argv[5]),
+        "disk_gb": int(sys.argv[6]),
+        "arch": sys.argv[7],
+        "os": sys.argv[8],
     }},
 }}))
 PY
 """
     if is_local:
         proc = run_local(["bash", "-lc", script], timeout=180)
-        used_key = str(FLEET_KEY)
+        used_key = str(NODE_KEY)
     else:
         proc = None
         used_key = ""
-        for k in candidate_keys(None, extra_key) or [None]:
-            cmd = ssh_base_cmd(host, user, port, k, timeout=10, multiplex=False) + [script]
+        for k, c in candidate_keys(None, extra_key) or [(None, None)]:
+            cmd = ssh_base_cmd(host, user, port, k, c, timeout=10, multiplex=False) + [script]
             p = run_local(cmd, timeout=180)
             if p.returncode == 0:
                 proc = p
@@ -465,107 +1051,13 @@ PY
     return {}
 
 
-def render_hosts_block(cfg: dict[str, Any]) -> str:
-    domain = cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN)
-    lines = [HOSTS_BEGIN]
-    for n in cfg["nodes"]:
-        names: list[str] = []
-        for cand in [n["name"], f"{n['name']}.{domain}", n.get("hostname", "")] + list(n.get("aliases", [])):
-            c = cand.strip()
-            if c and c not in names:
-                names.append(c)
-                if "." not in c and f"{c}.{domain}" not in names:
-                    names.append(f"{c}.{domain}")
-        lines.append(f"{n['mesh_ip']:<16} {' '.join(names)}")
-    lines.append(HOSTS_END)
-    return "\n".join(lines) + "\n"
-
-
-def render_ssh_config(cfg: dict[str, Any]) -> str:
-    domain = cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN)
-    key_path = cfg.get("mesh", {}).get("ssh_key_path", "~/.fleet/keys/fleet_ed25519")
-    lines = [
-        "# Managed by `fleet sync` — do not edit manually.",
-        "# Re-generate via: fleet sync",
-        "",
-    ]
-    for n in cfg["nodes"]:
-        user = n.get("ssh_user", DEFAULT_SSH_USER)
-        port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
-        patterns: list[str] = []
-        for cand in [n["name"], f"{n['name']}.{domain}", n.get("hostname", "")] + list(n.get("aliases", [])):
-            c = cand.strip()
-            if c and c not in patterns:
-                patterns.append(c)
-                if "." not in c and f"{c}.{domain}" not in patterns:
-                    patterns.append(f"{c}.{domain}")
-        lines.extend([
-            f"Host {' '.join(patterns)}",
-            f"    HostName {n['mesh_ip']}",
-            f"    Port {port}",
-            f"    User {user}",
-            f"    IdentityFile {key_path}",
-            "    IdentitiesOnly yes",
-            "    ControlMaster auto",
-            "    ControlPath ~/.ssh/cm-%r@%h:%p",
-            "    ControlPersist 10m",
-            "    ServerAliveInterval 30",
-            "    ServerAliveCountMax 6",
-            "    ConnectTimeout 10",
-            "    StrictHostKeyChecking accept-new",
-            "",
-            f"Host {n['name']}-pub",
-            f"    HostName {n['public_ip']}",
-            f"    Port {port}",
-            f"    User {user}",
-            f"    IdentityFile {key_path}",
-            "    IdentitiesOnly yes",
-            "    ServerAliveInterval 30",
-            "    ServerAliveCountMax 6",
-            "    ConnectTimeout 10",
-            "    StrictHostKeyChecking accept-new",
-            "",
-        ])
-    return "\n".join(lines)
-
-
-def render_wg_config(cfg: dict[str, Any], self_node: dict[str, Any]) -> str:
-    subnet = ipaddress.ip_network(cfg.get("mesh", {}).get("subnet", DEFAULT_SUBNET))
-    prefixlen = subnet.prefixlen
-    wg_port = int(self_node.get("wg_port", cfg.get("mesh", {}).get("wg_port", DEFAULT_WG_PORT)))
-    lines = [
-        "# Managed by `fleet sync` — private key substituted on-host.",
-        "[Interface]",
-        f"Address = {self_node['mesh_ip']}/{prefixlen}",
-        f"ListenPort = {wg_port}",
-        "PrivateKey = __WG_PRIVATE_KEY__",
-        "MTU = 1420",
-        "",
-    ]
-    for peer in cfg["nodes"]:
-        if peer["name"] == self_node["name"]:
-            continue
-        if not peer.get("wg_pubkey"):
-            continue
-        p_port = int(peer.get("wg_port", cfg.get("mesh", {}).get("wg_port", DEFAULT_WG_PORT)))
-        lines.extend([
-            f"# {peer['name']} ({peer.get('hostname', '')})",
-            "[Peer]",
-            f"PublicKey = {peer['wg_pubkey']}",
-            f"AllowedIPs = {peer['mesh_ip']}/32",
-            f"Endpoint = {peer['public_ip']}:{p_port}",
-            "PersistentKeepalive = 25",
-            "",
-        ])
-    return "\n".join(lines)
-
-
 def collect_host_keys(cfg: dict[str, Any]) -> str:
-    """Gather SSH host public keys for every node and emit known_hosts lines for public + mesh IPs."""
     domain = cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN)
     entries: list[str] = []
 
     def scan_one(n: dict[str, Any]) -> list[str]:
+        if n.get("nat") or not n.get("public_ip"):
+            return []
         port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
         pub_ip = n["public_ip"]
         mesh_ip = n["mesh_ip"]
@@ -599,10 +1091,8 @@ def collect_host_keys(cfg: dict[str, Any]) -> str:
 
 
 def register_agents_local(mcp_cmd: str, skill_root: Path | None = None) -> list[str]:
-    """Wire fleet-mesh MCP server and skill symlinks for Claude Code, Codex, Gemini CLI, and Antigravity."""
     actions: list[str] = []
 
-    # 1. Antigravity global MCP (~/.gemini/config/mcp_config.json)
     agy_mcp = HOME / ".gemini" / "config" / "mcp_config.json"
     agy_mcp.parent.mkdir(parents=True, exist_ok=True)
     agy_data = json.loads(agy_mcp.read_text()) if (agy_mcp.exists() and agy_mcp.read_text().strip()) else {}
@@ -610,7 +1100,6 @@ def register_agents_local(mcp_cmd: str, skill_root: Path | None = None) -> list[
     agy_mcp.write_text(json.dumps(agy_data, indent=2) + "\n")
     actions.append(f"antigravity:{agy_mcp}")
 
-    # 2. Gemini CLI user settings (~/.gemini/settings.json)
     gem_set = HOME / ".gemini" / "settings.json"
     gem_set.parent.mkdir(parents=True, exist_ok=True)
     gem_data = json.loads(gem_set.read_text()) if (gem_set.exists() and gem_set.read_text().strip()) else {}
@@ -618,7 +1107,6 @@ def register_agents_local(mcp_cmd: str, skill_root: Path | None = None) -> list[
     gem_set.write_text(json.dumps(gem_data, indent=2) + "\n")
     actions.append(f"gemini-cli:{gem_set}")
 
-    # 3. Claude Code user config (~/.claude.json)
     cl_json = HOME / ".claude.json"
     if cl_json.exists() or (HOME / ".claude").exists() or shutil.which("claude"):
         cl_data = json.loads(cl_json.read_text()) if (cl_json.exists() and cl_json.read_text().strip()) else {}
@@ -631,7 +1119,6 @@ def register_agents_local(mcp_cmd: str, skill_root: Path | None = None) -> list[
         cl_json.write_text(json.dumps(cl_data, indent=2) + "\n")
         actions.append(f"claude-code:{cl_json}")
 
-    # 4. Codex global config (~/.codex/config.toml)
     cx_dir = HOME / ".codex"
     if cx_dir.exists() or shutil.which("codex"):
         cx_dir.mkdir(parents=True, exist_ok=True)
@@ -642,7 +1129,6 @@ def register_agents_local(mcp_cmd: str, skill_root: Path | None = None) -> list[
             cx_cfg.write_text((cx_txt.rstrip() + "\n" if cx_txt.strip() else "") + block.lstrip("\n"))
         actions.append(f"codex:{cx_cfg}")
 
-    # 5. Cross-agent skill symlinks
     if skill_root and skill_root.exists():
         for link_dir in [
             HOME / ".claude" / "skills",
@@ -671,8 +1157,9 @@ def sync_single_node(
     hosts_block: str,
     ssh_conf: str,
     known_hosts_block: str,
-    fleet_priv: str,
-    fleet_pub: str,
+    ca_pub: str,
+    node_cert: str,
+    peer_psks: dict[str, str],
     fleet_json_str: str,
     fleet_cli_src: str,
     fleet_mcp_src: str | None,
@@ -681,17 +1168,19 @@ def sync_single_node(
     via: str = "public",
 ) -> tuple[str, bool, str]:
     iface = cfg.get("mesh", {}).get("interface", DEFAULT_IFACE)
-    wg_conf_tpl = render_wg_config(cfg, node)
+    wg_conf_tpl = render_wg_config(cfg, node, peer_psks=peer_psks)
     payload = {
         "iface": iface,
         "mesh_ip": node["mesh_ip"],
         "subnet_prefix": ipaddress.ip_network(cfg["mesh"]["subnet"]).prefixlen,
+        "ssh_user": node.get("ssh_user", DEFAULT_SSH_USER),
+        "relay_fwd": needs_relay_forwarding(cfg, node),
         "hosts_block": hosts_block,
         "ssh_conf": ssh_conf,
         "known_hosts_block": known_hosts_block,
+        "ca_pub": ca_pub,
+        "node_cert": node_cert,
         "wg_conf_tpl": wg_conf_tpl,
-        "fleet_priv": fleet_priv,
-        "fleet_pub": fleet_pub,
         "fleet_json": fleet_json_str,
         "fleet_cli": fleet_cli_src,
         "fleet_mcp": fleet_mcp_src,
@@ -704,7 +1193,7 @@ import json, os, pathlib, re, subprocess, sys
 data = json.load(sys.stdin)
 home = pathlib.Path.home()
 
-# 1. Directories & fleet SSH keypair + authorized_keys
+# 1. Directories, CA trust in authorized_keys, and node's short-lived SSH cert (CA privkey NEVER copied!)
 ssh_dir = home / ".ssh"
 conf_d = ssh_dir / "config.d"
 fleet_dir = home / ".fleet"
@@ -714,23 +1203,21 @@ for d, mode in [(ssh_dir, 0o700), (conf_d, 0o700), (fleet_dir, 0o700), (keys_dir
     d.mkdir(parents=True, exist_ok=True)
     os.chmod(d, mode)
 
-priv_p = keys_dir / "fleet_ed25519"
-pub_p = keys_dir / "fleet_ed25519.pub"
-priv_p.write_text(data["fleet_priv"])
-os.chmod(priv_p, 0o600)
-pub_p.write_text(data["fleet_pub"].strip() + "\n")
-os.chmod(pub_p, 0o644)
+if data.get("node_cert"):
+    cert_p = keys_dir / "node_ed25519-cert.pub"
+    cert_p.write_text(data["node_cert"].strip() + "\n")
+    os.chmod(cert_p, 0o644)
 
-auth_p = ssh_dir / "authorized_keys"
-auth_p.touch(exist_ok=True)
-os.chmod(auth_p, 0o600)
-existing_auth = auth_p.read_text().splitlines()
-pub_line = data["fleet_pub"].strip()
-if pub_line not in existing_auth:
-    with auth_p.open("a") as fh:
-        if existing_auth and not auth_p.read_text().endswith("\n"):
-            fh.write("\n")
-        fh.write(pub_line + "\n")
+if data.get("ca_pub"):
+    auth_p = ssh_dir / "authorized_keys"
+    auth_p.touch(exist_ok=True)
+    txt = auth_p.read_text()
+    begin, end = "# BEGIN FLEET-CA (managed by fleet sync)", "# END FLEET-CA"
+    pat = re.compile(re.escape(begin) + r".*?" + re.escape(end) + r"\n?", re.S)
+    cleaned = pat.sub("", txt).rstrip("\n")
+    block = f'{begin}\ncert-authority,principals="{data["ssh_user"]}" {data["ca_pub"].strip()}\n{end}\n'
+    auth_p.write_text((cleaned + "\n\n" if cleaned else "") + block)
+    os.chmod(auth_p, 0o600)
 
 # 2. ~/.ssh/config Include + config.d/fleet.conf
 (conf_d / "fleet.conf").write_text(data["ssh_conf"])
@@ -740,11 +1227,10 @@ ssh_cfg = ssh_dir / "config"
 include_line = "Include ~/.ssh/config.d/*.conf"
 old_cfg = ssh_cfg.read_text() if ssh_cfg.exists() else ""
 if include_line not in old_cfg.splitlines():
-    new_cfg = include_line + "\n\n" + old_cfg.lstrip("\n")
-    ssh_cfg.write_text(new_cfg)
+    ssh_cfg.write_text(include_line + "\n\n" + old_cfg.lstrip("\n"))
     os.chmod(ssh_cfg, 0o600)
 
-# 3. Merge known_hosts cleanly (preserving existing host keys)
+# 3. Merge known_hosts cleanly
 kh_p = ssh_dir / "known_hosts"
 kh_p.touch(exist_ok=True)
 os.chmod(kh_p, 0o600)
@@ -850,6 +1336,13 @@ p = subprocess.run(
 if p.returncode != 0:
     raise RuntimeError("Failed writing wg conf: " + p.stderr)
 
+if data.get("relay_fwd"):
+    subprocess.run(["sudo", "-n", "sysctl", "-w", "net.ipv4.ip_forward=1"], capture_output=True)
+    subprocess.run(
+        ["sudo", "-n", "bash", "-c", f"iptables -C FORWARD -i {iface} -o {iface} -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i {iface} -o {iface} -j ACCEPT"],
+        capture_output=True,
+    )
+
 up = subprocess.run(["ip", "link", "show", iface], capture_output=True).returncode == 0
 if not up:
     r = subprocess.run(["sudo", "-n", "wg-quick", "up", iface], text=True, capture_output=True)
@@ -886,29 +1379,36 @@ print(f"SYNC_OK peers={len(peers)} ip={data['mesh_ip']}")
     return node["name"], False, (proc.stderr or proc.stdout).strip()[:400]
 
 
+# ---------------------------------------------------------------------------
+# Subcommand Implementations
+# ---------------------------------------------------------------------------
+
+
 def cmd_init(args: argparse.Namespace) -> None:
-    """Initialize the local machine as the fleet controller node."""
     pub_ip = args.public_ip or detect_primary_ip()
     user = args.user or DEFAULT_SSH_USER
     port = args.ssh_port or DEFAULT_SSH_PORT
-    _, fleet_pub = ensure_fleet_ssh_key()
+    if CONFIG_PATH.exists() and not args.force:
+        die(f"{CONFIG_PATH} already exists. Pass --force to re-initialize, or use 'fleet add'.")
 
+    _, ca_pub = ensure_ca_key()
     cfg = {
-        "version": 1,
+        "version": 2,
         "mesh": {
             "interface": args.iface,
             "subnet": args.subnet,
             "domain": args.domain,
             "wg_port": args.wg_port,
-            "ssh_key_path": "~/.fleet/keys/fleet_ed25519",
+            "topology": args.topology,
+            "cert_ttl": args.cert_ttl,
+            "preshared_keys": True,
+            "ca_pubkey": ca_pub,
+            "ssh_key_path": "~/.fleet/keys/node_ed25519",
         },
         "controller": args.name,
         "nodes": [],
     }
-    if CONFIG_PATH.exists() and not args.force:
-        die(f"{CONFIG_PATH} already exists. Pass --force to re-initialize, or use 'fleet add'.")
-
-    probe = probe_and_bootstrap_node(user, pub_ip, port, None, fleet_pub, iface=args.iface, is_local=True)
+    probe = probe_and_bootstrap_node(user, pub_ip, port, None, ca_pub, iface=args.iface, is_local=True)
     mesh_ip = args.mesh_ip or next_mesh_ip(cfg)
     aliases = [a.strip() for a in (args.alias or "").split(",") if a.strip()]
     if probe["hostname"] and probe["hostname"] != args.name and probe["hostname"] not in aliases:
@@ -925,26 +1425,58 @@ def cmd_init(args: argparse.Namespace) -> None:
         "mesh_ip": mesh_ip,
         "wg_port": args.wg_port,
         "wg_pubkey": probe["wg_pubkey"],
+        "ssh_pubkey": probe["ssh_pubkey"],
         "role": "controller",
+        "relay": True,
+        "nat": False,
+        "zone": args.zone,
         "tags": tags,
-        "bootstrap_key": str(FLEET_KEY),
+        "bootstrap_key": str(NODE_KEY),
         "specs": probe["specs"],
     })
     save_config(cfg)
-    print(f"[OK] initialized controller '{args.name}' ({pub_ip}:{port} -> mesh {mesh_ip}, subnet {args.subnet})")
+    print(f"[OK] initialized controller '{args.name}' ({pub_ip}:{port} -> mesh {mesh_ip}, topology={args.topology}, CA active)")
     if not args.no_sync:
         cmd_sync(argparse.Namespace(nodes=None, via="public", json=args.json))
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
     cfg = load_config()
-    ensure_fleet_ssh_key()
-    nodes = resolve_targets(cfg, args.nodes) if args.nodes else cfg["nodes"]
+    _, ca_pub = ensure_ca_key()
+    cfg["mesh"]["ca_pubkey"] = ca_pub
+    use_psk = bool(cfg["mesh"].get("preshared_keys", True))
+    all_psks = ensure_all_pair_psks(cfg) if use_psk else {}
+
+    all_principals = sorted({n.get("ssh_user", DEFAULT_SSH_USER) for n in cfg["nodes"]})
+    cert_ttl = cfg["mesh"].get("cert_ttl", DEFAULT_CERT_TTL)
+
+    # Ensure every manageable node has an isolated per-node ssh_pubkey & fresh short-lived CA cert
+    targets = resolve_targets(cfg, args.nodes) if args.nodes else [n for n in cfg["nodes"] if not n.get("client_only")]
+    iface = cfg["mesh"]["interface"]
+    node_certs: dict[str, str] = {}
+    for n in targets:
+        if not n.get("ssh_pubkey"):
+            probe = probe_and_bootstrap_node(
+                n.get("ssh_user", DEFAULT_SSH_USER),
+                pick_ssh_host(cfg, n, args.via),
+                int(n.get("ssh_port", DEFAULT_SSH_PORT)),
+                n.get("bootstrap_key"),
+                ca_pub,
+                iface=iface,
+                is_local=is_local_node(n),
+            )
+            n["ssh_pubkey"] = probe["ssh_pubkey"]
+            n["wg_pubkey"] = probe["wg_pubkey"]
+        if n.get("ssh_pubkey"):
+            signed = sign_node_certificate(n["name"], n["ssh_pubkey"], all_principals, ttl=cert_ttl)
+            node_certs[n["name"]] = signed["cert"]
+            n["cert_serial"] = signed["serial"]
+            n["cert_valid_to"] = signed["valid_to"]
+    save_config(cfg)
+
     hosts_block = render_hosts_block(cfg)
-    ssh_conf = render_ssh_config(cfg)
+    ssh_conf = render_ssh_config(cfg, use_ca_cert=True)
     known_hosts_block = collect_host_keys(cfg)
-    fleet_priv = FLEET_KEY.read_text()
-    fleet_pub = FLEET_PUB.read_text().strip()
     fleet_json_str = json.dumps(cfg, indent=2) + "\n"
     fleet_cli_src = Path(__file__).resolve().read_text()
     mcp_path = Path(__file__).resolve().parent / "fleet-mcp"
@@ -957,7 +1489,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     skill_yaml_src = skill_yaml_path.read_text() if skill_yaml_path.exists() else None
 
     results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(nodes)))) as ex:
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(targets)))) as ex:
         futs = {
             ex.submit(
                 sync_single_node,
@@ -966,8 +1498,9 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 hosts_block=hosts_block,
                 ssh_conf=ssh_conf,
                 known_hosts_block=known_hosts_block,
-                fleet_priv=fleet_priv,
-                fleet_pub=fleet_pub,
+                ca_pub=ca_pub,
+                node_cert=node_certs.get(n["name"], ""),
+                peer_psks=psks_for_node(all_psks, n["name"]) if use_psk else {},
                 fleet_json_str=fleet_json_str,
                 fleet_cli_src=fleet_cli_src,
                 fleet_mcp_src=fleet_mcp_src,
@@ -975,7 +1508,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 skill_yaml_src=skill_yaml_src,
                 via=args.via,
             ): n
-            for n in nodes
+            for n in targets
         }
         for f in as_completed(futs):
             name, ok, msg = f.result()
@@ -992,6 +1525,337 @@ def cmd_sync(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_rotate_keys(args: argparse.Namespace) -> None:
+    """Zero-downtime rotation of OpenSSH CA, per-node SSH keys, WireGuard keys, and/or post-quantum PSKs."""
+    cfg = load_config()
+    rot_ca = args.ca or args.all
+    rot_ssh = args.ssh or args.all
+    rot_wg = args.wg or args.all
+    rot_psk = args.psk or args.all or rot_wg
+    if not any((rot_ca, rot_ssh, rot_wg, rot_psk)):
+        die("Specify at least one of --ca, --ssh, --wg, --psk, or --all.")
+
+    if args.ttl:
+        cfg["mesh"]["cert_ttl"] = args.ttl
+    _, ca_pub = ensure_ca_key(rotate=rot_ca)
+    cfg["mesh"]["ca_pubkey"] = ca_pub
+
+    if rot_ssh or rot_wg:
+        iface = cfg["mesh"]["interface"]
+        for n in cfg["nodes"]:
+            if n.get("client_only"):
+                continue
+            probe = probe_and_bootstrap_node(
+                n.get("ssh_user", DEFAULT_SSH_USER),
+                pick_ssh_host(cfg, n, "auto"),
+                int(n.get("ssh_port", DEFAULT_SSH_PORT)),
+                n.get("bootstrap_key"),
+                ca_pub,
+                iface=iface,
+                is_local=is_local_node(n),
+                rotate_wg=rot_wg,
+                rotate_ssh=rot_ssh,
+            )
+            n["wg_pubkey"] = probe["wg_pubkey"]
+            n["ssh_pubkey"] = probe["ssh_pubkey"]
+
+    if rot_psk:
+        ensure_all_pair_psks(cfg, rotate=True)
+
+    save_config(cfg)
+    print(f"[OK] rotated keys (ca={rot_ca}, ssh={rot_ssh}, wg={rot_wg}, psk={rot_psk}); converging fleet...")
+    cmd_sync(argparse.Namespace(nodes=None, via="auto", json=args.json))
+
+
+def audit_fleet_security(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Audit security posture of local fleet state, topology invariants, CA certs, and PSK coverage."""
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str, severity: str = "high") -> None:
+        checks.append({"check": name, "ok": ok, "severity": severity, "detail": detail})
+
+    # 1. File permissions
+    for label, path, want in [
+        ("fleet_dir_mode", FLEET_DIR, 0o700),
+        ("keys_dir_mode", KEYS_DIR, 0o700),
+        ("config_mode", CONFIG_PATH, 0o600),
+        ("ca_key_mode", CA_KEY, 0o600),
+        ("node_key_mode", NODE_KEY, 0o600),
+        ("psks_mode", PSKS_PATH, 0o600),
+    ]:
+        if path.exists():
+            mode = os.stat(path).st_mode & 0o777
+            add(label, mode == want, f"{path} mode={oct(mode)} (expected {oct(want)})", "high")
+
+    # 2. Ensure no private keys leaked into fleet.json
+    raw_cfg = json.dumps(cfg)
+    leaked = any(tok in raw_cfg for tok in ("PRIVATE KEY", "PresharedKey", "private_key"))
+    add("no_private_keys_in_inventory", not leaked, "fleet.json contains zero private keys or PSKs", "critical")
+
+    # 3. OpenSSH CA presence & certificate expiry
+    ca_ok = bool(cfg.get("mesh", {}).get("ca_pubkey"))
+    add("openssh_ca_configured", ca_ok, "OpenSSH User CA public key configured in mesh", "high")
+    if NODE_CERT.exists():
+        ci = inspect_certificate(NODE_CERT)
+        days = ci.get("days_left", -1)
+        add(
+            "local_node_cert_valid",
+            bool(ci.get("valid")) and not ci.get("expired", True) and days > 1,
+            f"serial={ci.get('serial')} valid_to={ci.get('valid_to')} days_left={days}",
+            "high",
+        )
+    else:
+        add("local_node_cert_valid", False, f"Missing signed cert at {NODE_CERT} (run 'fleet sync')", "medium")
+
+    # 4. Post-quantum WireGuard PSK coverage
+    nodes = cfg.get("nodes", [])
+    expected_pairs = len(nodes) * (len(nodes) - 1) // 2
+    if expected_pairs > 0:
+        psks = load_psks()
+        present = sum(1 for i, a in enumerate(nodes) for b in nodes[i + 1 :] if pair_key(a["name"], b["name"]) in psks)
+        add(
+            "wireguard_pq_psk_coverage",
+            present == expected_pairs,
+            f"{present}/{expected_pairs} peer pairs have unique 256-bit PresharedKeys",
+            "medium",
+        )
+
+    # 5. WireGuard topology routing invariants (zero duplicate CIDRs, full reachability)
+    dup_errors: list[str] = []
+    reach_errors: list[str] = []
+    for n in nodes:
+        if not n.get("wg_pubkey"):
+            continue
+        peers = select_wg_peers(cfg, n)
+        seen_cidrs: set[str] = set()
+        nets = []
+        for entry in peers:
+            for c in entry["allowed_ips"]:
+                if c in seen_cidrs:
+                    dup_errors.append(f"{n['name']}: duplicate CIDR {c}")
+                seen_cidrs.add(c)
+                nets.append(ipaddress.ip_network(c))
+        for other in nodes:
+            if other["name"] == n["name"] or not other.get("wg_pubkey"):
+                continue
+            ip_obj = ipaddress.ip_address(other["mesh_ip"])
+            if not any(ip_obj in net for net in nets):
+                reach_errors.append(f"{n['name']} -> {other['name']} ({other['mesh_ip']}) unrouted")
+    add("topology_no_duplicate_cidrs", not dup_errors, "; ".join(dup_errors) or "0 duplicate AllowedIPs across all nodes", "critical")
+    add("topology_full_reachability", not reach_errors, "; ".join(reach_errors[:5]) or f"all {len(nodes)} nodes mutually routable", "critical")
+
+    passed = sum(1 for c in checks if c["ok"])
+    score = round(100.0 * passed / max(1, len(checks)), 1)
+    return {
+        "passed": passed,
+        "total": len(checks),
+        "score": score,
+        "all_ok": passed == len(checks),
+        "checks": checks,
+    }
+
+
+def audit_remote_nodes(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Deep fleet-wide security check verifying CA isolation, PSK activation, and cert validity on every node."""
+    iface = cfg["mesh"]["interface"]
+    targets = [n for n in cfg["nodes"] if not n.get("client_only")]
+
+    def check_node(n: dict[str, Any]) -> list[dict[str, Any]]:
+        is_ctrl = n.get("role") == "controller" or n["name"] == cfg.get("controller")
+        remote_py = f"""
+import json, os, pathlib, re, subprocess
+home = pathlib.Path.home()
+ca_priv_exists = (home / ".fleet/ca/fleet_ca").exists()
+psks_exists = (home / ".fleet/keys/psks.json").exists()
+node_key = home / ".fleet/keys/node_ed25519"
+node_cert = home / ".fleet/keys/node_ed25519-cert.pub"
+node_key_ok = node_key.exists() and (os.stat(node_key).st_mode & 0o777) == 0o600
+cert_ok = False
+if node_cert.exists():
+    p = subprocess.run(["ssh-keygen", "-L", "-f", str(node_cert)], text=True, capture_output=True)
+    cert_ok = p.returncode == 0 and "Key ID:" in p.stdout
+wg_key_mode = None
+p_wk = subprocess.run(["sudo", "-n", "stat", "-c", "%a", f"/etc/wireguard/{iface}.key"], text=True, capture_output=True)
+if p_wk.returncode == 0:
+    wg_key_mode = p_wk.stdout.strip()
+psk_total = 0
+psk_active = 0
+p_pk = subprocess.run(["sudo", "-n", "wg", "show", {iface!r}, "preshared-keys"], text=True, capture_output=True)
+if p_pk.returncode == 0:
+    for ln in p_pk.stdout.splitlines():
+        parts = ln.split()
+        if len(parts) == 2:
+            psk_total += 1
+            if parts[1] != "(none)":
+                psk_active += 1
+print(json.dumps({{
+    "ca_priv_exists": ca_priv_exists,
+    "psks_exists": psks_exists,
+    "node_key_ok": node_key_ok,
+    "cert_ok": cert_ok,
+    "wg_key_mode": wg_key_mode,
+    "psk_active": psk_active,
+    "psk_total": psk_total,
+}}))
+"""
+        proc = ssh_run(cfg, n, "python3 -c " + shlex.quote(remote_py), via="auto", timeout=20)
+        if proc.returncode != 0:
+            return [{"check": f"remote:{n['name']}:reachable", "ok": False, "severity": "critical", "detail": (proc.stderr or proc.stdout).strip()[:160]}]
+        st = json.loads(proc.stdout.strip().splitlines()[-1])
+        res = [
+            {"check": f"remote:{n['name']}:node_key_cert", "ok": bool(st["node_key_ok"] and st["cert_ok"]), "severity": "high", "detail": f"node_key_0600={st['node_key_ok']} ca_cert_valid={st['cert_ok']}"},
+            {"check": f"remote:{n['name']}:wg_key_mode", "ok": st["wg_key_mode"] == "600", "severity": "high", "detail": f"/etc/wireguard/{iface}.key mode={st['wg_key_mode']}"},
+            {"check": f"remote:{n['name']}:wg_kernel_psks", "ok": st["psk_total"] > 0 and st["psk_active"] == st["psk_total"], "severity": "medium", "detail": f"{st['psk_active']}/{st['psk_total']} kernel WG peers have active PQ-PSK"},
+        ]
+        if not is_ctrl:
+            res.append({"check": f"remote:{n['name']}:ca_isolated", "ok": not st["ca_priv_exists"] and not st["psks_exists"], "severity": "critical", "detail": f"ca_priv_on_worker={st['ca_priv_exists']} global_psks_on_worker={st['psks_exists']}"})
+        return res
+
+    all_checks: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(targets)))) as ex:
+        for res in ex.map(check_node, targets):
+            all_checks.extend(res)
+    return all_checks
+
+
+def cmd_audit(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    report = audit_fleet_security(cfg)
+    if args.deep:
+        extra = audit_remote_nodes(cfg)
+        report["checks"].extend(extra)
+        report["passed"] = sum(1 for c in report["checks"] if c["ok"])
+        report["total"] = len(report["checks"])
+        report["score"] = round(100.0 * report["passed"] / max(1, report["total"]), 1)
+        report["all_ok"] = report["passed"] == report["total"]
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Fleet Security & Topology Audit: {report['passed']}/{report['total']} checks PASS (score: {report['score']}/100)")
+        for c in report["checks"]:
+            mark = "PASS" if c["ok"] else "FAIL"
+            print(f"  [{mark}] ({c['severity']:<8}) {c['check']:<36} {c['detail']}")
+    if not report["all_ok"]:
+        sys.exit(1)
+
+
+def cmd_topology(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    if args.action == "show":
+        topo = cfg["mesh"].get("topology", DEFAULT_TOPOLOGY)
+        stats = []
+        for n in cfg["nodes"]:
+            peers = select_wg_peers(cfg, n) if n.get("wg_pubkey") else []
+            stats.append({
+                "name": n["name"],
+                "role": n.get("role", "worker"),
+                "relay": is_relay_node(n),
+                "nat": bool(n.get("nat")),
+                "zone": n.get("zone", "default"),
+                "wg_peers": len(peers),
+            })
+        out = {
+            "topology": topo,
+            "node_count": len(cfg["nodes"]),
+            "total_peer_entries": sum(s["wg_peers"] for s in stats),
+            "nodes": stats,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"Topology: {topo} | {out['node_count']} nodes | {out['total_peer_entries']} total WireGuard peer entries")
+            for s in stats:
+                flags = ",".join(f for f, on in [("relay", s["relay"]), ("nat", s["nat"])] if on) or "-"
+                print(f"  {s['name']:<14} role={s['role']:<10} zone={s['zone']:<10} peers={s['wg_peers']:<4} flags={flags}")
+    elif args.action == "set":
+        if args.mode not in VALID_TOPOLOGIES:
+            die(f"Topology must be one of: {', '.join(VALID_TOPOLOGIES)}")
+        cfg["mesh"]["topology"] = args.mode
+        save_config(cfg)
+        print(f"[OK] topology set to '{args.mode}'")
+        if not args.no_sync:
+            cmd_sync(argparse.Namespace(nodes=None, via="auto", json=args.json))
+
+
+def cmd_add_client(args: argparse.Namespace) -> None:
+    """Register a NAT/laptop/mobile WireGuard client without SSHing into it and output its .conf."""
+    cfg = load_config()
+    if find_node(cfg, args.name):
+        die(f"Node '{args.name}' already exists.")
+    if not get_relays(cfg):
+        die("At least one public relay/controller node must exist before adding a NAT client.")
+
+    # Generate WireGuard keypair locally for the client (private key is ONLY printed/written to --out, NEVER stored in fleet.json!)
+    if shutil.which("wg"):
+        priv = run_local(["wg", "genkey"], check=True).stdout.strip()
+        pub = run_local(["wg", "pubkey"], input_text=priv + "\n", check=True).stdout.strip()
+    else:
+        die("`wg` binary is required locally to generate a Curve25519 client keypair.")
+
+    mesh_ip = args.mesh_ip or next_mesh_ip(cfg)
+    node = {
+        "name": args.name,
+        "hostname": args.name,
+        "aliases": [a.strip() for a in (args.alias or "").split(",") if a.strip()],
+        "public_ip": "",
+        "ssh_user": args.user or DEFAULT_SSH_USER,
+        "ssh_port": args.ssh_port,
+        "mesh_ip": mesh_ip,
+        "wg_port": cfg["mesh"].get("wg_port", DEFAULT_WG_PORT),
+        "wg_pubkey": pub,
+        "role": "worker",
+        "relay": False,
+        "nat": True,
+        "client_only": True,
+        "zone": args.zone,
+        "tags": sorted(set(["client", "nat"] + [t.strip() for t in (args.tags or "").split(",") if t.strip()])),
+        "specs": {},
+    }
+    cfg["nodes"].append(node)
+    use_psk = bool(cfg["mesh"].get("preshared_keys", True))
+    psks = ensure_all_pair_psks(cfg) if use_psk else {}
+    save_config(cfg)
+
+    conf = render_wg_config(
+        cfg,
+        node,
+        peer_psks=psks_for_node(psks, node["name"]) if use_psk else {},
+        private_key_placeholder=priv,
+    )
+    if args.out:
+        out_p = Path(args.out).expanduser()
+        out_p.write_text(conf)
+        os.chmod(out_p, 0o600)
+        print(f"[OK] added NAT client '{args.name}' ({mesh_ip}) and wrote WireGuard config -> {out_p} (0600)")
+    else:
+        print(conf)
+
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(nodes=None, via="auto", json=False))
+
+
+def cmd_export_wg(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    node = find_node(cfg, args.name)
+    if not node:
+        die(f"Unknown node '{args.name}'.")
+    use_psk = bool(cfg["mesh"].get("preshared_keys", True))
+    psks = load_psks() if use_psk else {}
+    conf = render_wg_config(
+        cfg,
+        node,
+        peer_psks=psks_for_node(psks, node["name"]) if use_psk else {},
+        private_key_placeholder=args.private_key or "<REPLACE_WITH_NODE_WG_PRIVATE_KEY>",
+    )
+    if args.out:
+        out_p = Path(args.out).expanduser()
+        out_p.write_text(conf)
+        os.chmod(out_p, 0o600)
+        print(f"[OK] exported WireGuard config for '{node['name']}' -> {out_p}")
+    else:
+        sys.stdout.write(conf)
+
+
 def cmd_register_agents(args: argparse.Namespace) -> None:
     mcp_cmd = args.mcp_bin or shutil.which("fleet-mcp") or str(LOCAL_BIN / "fleet-mcp")
     actions = register_agents_local(mcp_cmd, SKILL_SRC if SKILL_SRC.exists() else None)
@@ -1005,20 +1869,22 @@ def cmd_register_agents(args: argparse.Namespace) -> None:
 
 def cmd_list(args: argparse.Namespace) -> None:
     cfg = load_config()
-    nodes = resolve_targets(cfg, "all", tag=args.tag, role=args.role)
+    nodes = resolve_targets(cfg, "all", tag=args.tag, role=args.role, zone=args.zone)
     if args.json:
         print(json.dumps({"mesh": cfg["mesh"], "controller": cfg.get("controller"), "nodes": nodes}, indent=2))
         return
-    print(f"Mesh: {cfg['mesh']['interface']} ({cfg['mesh']['subnet']}, .{cfg['mesh']['domain']}) — {len(nodes)} node(s)")
-    print(f"{'NAME':<12} {'MESH_IP':<13} {'PUBLIC_IP':<17} {'ROLE':<11} {'SPECS':<15} {'ALIASES / TAGS'}")
-    print("-" * 100)
+    topo = cfg["mesh"].get("topology", DEFAULT_TOPOLOGY)
+    print(f"Mesh: {cfg['mesh']['interface']} ({cfg['mesh']['subnet']}, .{cfg['mesh']['domain']}, topology={topo}) — {len(nodes)} node(s)")
+    print(f"{'NAME':<12} {'MESH_IP':<12} {'PUBLIC_IP':<16} {'ROLE':<10} {'ZONE':<8} {'SPECS':<15} {'ALIASES / TAGS'}")
+    print("-" * 104)
     for n in nodes:
         sp = n.get("specs") or {}
-        specs_s = f"{sp.get('cpus', '?')}c/{sp.get('ram_gb', '?')}G/{sp.get('disk_gb', '?')}G"
+        specs_s = f"{sp.get('cpus', '?')}c/{sp.get('ram_gb', '?')}G/{sp.get('disk_gb', '?')}G" if sp else "client"
+        pub_s = "(nat)" if n.get("nat") else (n.get("public_ip") or "-")
         al = ",".join(n.get("aliases", []))
         tg = ",".join(f"@{t}" for t in n.get("tags", []))
         meta = "  ".join(x for x in [al, tg] if x)
-        print(f"{n['name']:<12} {n['mesh_ip']:<13} {n['public_ip']:<17} {n.get('role','worker'):<11} {specs_s:<15} {meta}")
+        print(f"{n['name']:<12} {n['mesh_ip']:<12} {pub_s:<16} {n.get('role','worker'):<10} {n.get('zone','default'):<8} {specs_s:<15} {meta}")
 
 
 def probe_node_status(cfg: dict[str, Any], node: dict[str, Any], timeout: int = 8) -> dict[str, Any]:
@@ -1033,6 +1899,16 @@ def probe_node_status(cfg: dict[str, Any], node: dict[str, Any], timeout: int = 
             m = re.search(r"time=([0-9.]+)\s*ms", pp.stdout)
             if m:
                 ping_ms = round(float(m.group(1)), 2)
+
+    if node.get("client_only"):
+        return {
+            "name": node["name"],
+            "mesh_ip": node["mesh_ip"],
+            "role": "client",
+            "nat": True,
+            "reachable": ping_ms is not None,
+            "mesh_ping_ms": ping_ms,
+        }
 
     remote_py = f"""
 import json, os, shutil, subprocess, time
@@ -1093,8 +1969,9 @@ print(json.dumps({{
                 "name": node["name"],
                 "hostname": node.get("hostname", ""),
                 "mesh_ip": node["mesh_ip"],
-                "public_ip": node["public_ip"],
+                "public_ip": node.get("public_ip", ""),
                 "role": node.get("role", "worker"),
+                "zone": node.get("zone", "default"),
                 "tags": node.get("tags", []),
                 "reachable": True,
                 "mesh_ping_ms": ping_ms,
@@ -1102,16 +1979,11 @@ print(json.dumps({{
                 **info,
             }
         except Exception as exc:
-            return {
-                "name": node["name"],
-                "mesh_ip": node["mesh_ip"],
-                "reachable": False,
-                "error": f"parse error: {exc}",
-            }
+            return {"name": node["name"], "mesh_ip": node["mesh_ip"], "reachable": False, "error": f"parse error: {exc}"}
     return {
         "name": node["name"],
         "mesh_ip": node["mesh_ip"],
-        "public_ip": node["public_ip"],
+        "public_ip": node.get("public_ip", ""),
         "role": node.get("role", "worker"),
         "reachable": False,
         "mesh_ping_ms": ping_ms,
@@ -1121,7 +1993,7 @@ print(json.dumps({{
 
 def cmd_status(args: argparse.Namespace) -> None:
     cfg = load_config()
-    nodes = resolve_targets(cfg, args.targets or "all", tag=args.tag, role=args.role)
+    nodes = resolve_targets(cfg, args.targets or "all", tag=args.tag, role=args.role, zone=args.zone)
     rows: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=min(16, max(1, len(nodes)))) as ex:
         futs = [ex.submit(probe_node_status, cfg, n, args.timeout) for n in nodes]
@@ -1144,6 +2016,10 @@ def cmd_status(args: argparse.Namespace) -> None:
         if not r.get("reachable"):
             print(f"{r['name']:<12} {r['mesh_ip']:<12} {'DOWN':<8} {'-':<6} {'-':<9} {'-':<12} {'-':<12} {'-':<4} {r.get('error','')}")
             continue
+        if r.get("role") == "client":
+            ping_s = f"{r['mesh_ping_ms']}ms" if r["mesh_ping_ms"] is not None else "n/a"
+            print(f"{r['name']:<12} {r['mesh_ip']:<12} {ping_s:<8} {'nat':<6} {'-':<9} {'-':<12} {'-':<12} {'-':<4} (client)")
+            continue
         ping_s = f"{r['mesh_ping_ms']}ms" if r["mesh_ping_ms"] is not None else "n/a"
         wg_s = f"{r['wg_active_peers']}/{r['wg_peers']}"
         load_s = f"{r['load1']:.2f}/{r['cpus']}"
@@ -1161,10 +2037,19 @@ def score_node(r: dict[str, Any]) -> float:
     return round(0.55 * cpu_free_ratio + 0.30 * ram_free_ratio + 0.15 * disk_bonus - docker_penalty, 4)
 
 
-def cmd_pick(args: argparse.Namespace) -> None:
-    cfg = load_config()
-    nodes = resolve_targets(cfg, "all", tag=args.tag, role=args.role)
-    excluded = {x.strip().lower() for x in (args.exclude or "").split(",") if x.strip()}
+def pick_best_nodes(
+    cfg: dict[str, Any],
+    *,
+    tag: str | None = None,
+    role: str | None = "worker",
+    zone: str | None = None,
+    min_ram_gb: float = 2.0,
+    min_disk_gb: float = 10.0,
+    exclude: str | None = None,
+    count: int = 1,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    nodes = [n for n in resolve_targets(cfg, "all", tag=tag, role=role or None, zone=zone) if not n.get("client_only")]
+    excluded = {x.strip().lower() for x in (exclude or "").split(",") if x.strip()}
     nodes = [
         n for n in nodes
         if n["name"].lower() not in excluded and not ({a.lower() for a in n.get("aliases", [])} & excluded)
@@ -1178,34 +2063,117 @@ def cmd_pick(args: argparse.Namespace) -> None:
     for r in rows:
         if not r.get("reachable"):
             continue
-        if r["ram_avail_gb"] < args.min_ram_gb or r["disk_free_gb"] < args.min_disk_gb:
+        if r.get("ram_avail_gb", 0.0) < min_ram_gb or r.get("disk_free_gb", 0.0) < min_disk_gb:
             continue
         sc = score_node(r)
         r["score"] = sc
         eligible.append((sc, r))
-
     if not eligible:
         die("No healthy nodes satisfy resource constraints.")
     eligible.sort(key=lambda x: x[0], reverse=True)
-    top = [r for _, r in eligible[: args.count]]
+    return [r for _, r in eligible[:count]], [r for _, r in eligible]
+
+
+def cmd_pick(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    top, cands = pick_best_nodes(
+        cfg,
+        tag=args.tag,
+        role=args.role,
+        zone=args.zone,
+        min_ram_gb=args.min_ram_gb,
+        min_disk_gb=args.min_disk_gb,
+        exclude=args.exclude,
+        count=args.count,
+    )
     if args.json:
-        print(json.dumps({"selected": top[0] if args.count == 1 else top, "candidates": [r for _, r in eligible]}, indent=2))
+        print(json.dumps({"selected": top[0] if args.count == 1 else top, "candidates": cands}, indent=2))
     else:
         for r in top:
             print(r["name"])
 
 
+def stream_exec_nodes(
+    cfg: dict[str, Any],
+    nodes: list[dict[str, Any]],
+    cmd_str: str,
+    *,
+    via: str = "auto",
+    timeout: int = 120,
+) -> list[dict[str, Any]]:
+    """Run command across nodes in parallel while streaming prefixed lines live."""
+    lock = threading.Lock()
+    results: list[dict[str, Any]] = []
+
+    def run_stream_one(n: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if is_local_node(n):
+            argv = ["bash", "-lc", cmd_str]
+        else:
+            host = pick_ssh_host(cfg, n, via)
+            user = n.get("ssh_user", DEFAULT_SSH_USER)
+            port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
+            key, cert = (candidate_keys(n) or [(None, None)])[0]
+            argv = ssh_base_cmd(host, user, port, key, cert, timeout=min(10, timeout), multiplex=(via != "public")) + [cmd_str]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        out_buf: list[str] = []
+        err_buf: list[str] = []
+
+        def pump(pipe, buf, dest, tag_str):
+            assert pipe is not None
+            for line in pipe:
+                buf.append(line)
+                with lock:
+                    dest.write(f"[{tag_str}] {line}")
+                    dest.flush()
+
+        t_out = threading.Thread(target=pump, args=(proc.stdout, out_buf, sys.stdout, n["name"]), daemon=True)
+        t_err = threading.Thread(target=pump, args=(proc.stderr, err_buf, sys.stderr, f"{n['name']}:err"), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = 124
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        return {
+            "node": n["name"],
+            "mesh_ip": n["mesh_ip"],
+            "returncode": rc,
+            "duration_s": round(time.monotonic() - t0, 2),
+            "stdout": "".join(out_buf),
+            "stderr": "".join(err_buf),
+        }
+
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(nodes)))) as ex:
+        futs = [ex.submit(run_stream_one, n) for n in nodes]
+        for f in as_completed(futs):
+            results.append(f.result())
+    order = {n["name"]: i for i, n in enumerate(cfg["nodes"])}
+    results.sort(key=lambda r: order.get(r["node"], 9999))
+    return results
+
+
 def cmd_exec(args: argparse.Namespace) -> None:
     cfg = load_config()
-    nodes = resolve_targets(cfg, args.target, tag=args.tag, role=args.role)
+    nodes = [n for n in resolve_targets(cfg, args.target, tag=args.tag, role=args.role, zone=args.zone) if not n.get("client_only")]
     if not nodes:
-        die("No matching targets.")
+        die("No matching executable targets.")
     cmd_parts = list(args.cmd)
     if cmd_parts and cmd_parts[0] == "--":
         cmd_parts = cmd_parts[1:]
     if not cmd_parts:
         die("Missing command to execute.")
     cmd_str = " ".join(cmd_parts) if len(cmd_parts) == 1 else " ".join(shlex.quote(c) for c in cmd_parts)
+
+    if args.stream and not args.json:
+        results = stream_exec_nodes(cfg, nodes, cmd_str, via=args.via, timeout=args.timeout)
+        rc = max((r["returncode"] for r in results), default=0)
+        if rc != 0:
+            sys.exit(rc if rc < 256 else 1)
+        return
 
     def run_one(n: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -1252,23 +2220,297 @@ def cmd_exec(args: argparse.Namespace) -> None:
         sys.exit(rc if rc < 256 else 1)
 
 
+# ---------------------------------------------------------------------------
+# Detached Async Job Runner (fleet job start|list|status|logs|kill)
+# ---------------------------------------------------------------------------
+
+
+def cmd_job(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    action = args.job_cmd
+
+    if action == "start":
+        cmd_parts = list(args.cmd)
+        if cmd_parts and cmd_parts[0] == "--":
+            cmd_parts = cmd_parts[1:]
+        if not cmd_parts:
+            die("Missing command to run (pass after --).")
+        cmd_str = " ".join(cmd_parts) if len(cmd_parts) == 1 else " ".join(shlex.quote(c) for c in cmd_parts)
+
+        if args.target.lower() == "auto":
+            top, _ = pick_best_nodes(cfg, tag=args.tag, role=args.role or "worker", zone=args.zone, count=1)
+            node = find_node(cfg, top[0]["name"])
+            assert node is not None
+        else:
+            node = find_node(cfg, args.target)
+            if not node:
+                die(f"Unknown node '{args.target}'.")
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        job_id = args.name or f"job-{ts}-{secrets.token_hex(3)}"
+        if not re.match(r"^[A-Za-z0-9._-]+$", job_id):
+            die("Job ID must contain only alphanumerics, '.', '_', or '-'.")
+
+        payload = {
+            "job_id": job_id,
+            "command": cmd_str,
+            "cwd": args.cwd or "",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "node": node["name"],
+        }
+        remote_py = r"""
+import json, os, pathlib, shlex, subprocess, sys
+
+d = json.load(sys.stdin)
+job_dir = pathlib.Path.home() / ".fleet" / "jobs" / d["job_id"]
+job_dir.mkdir(parents=True, exist_ok=True)
+log_f = job_dir / "output.log"
+rc_f = job_dir / "exit_code"
+meta_f = job_dir / "meta.json"
+run_f = job_dir / "run.sh"
+
+cwd_line = f'cd {shlex.quote(d["cwd"])}\n' if d.get("cwd") else ""
+run_f.write_text(
+    "#!/usr/bin/env bash\n"
+    "set -o pipefail\n"
+    + cwd_line
+    + f"({d['command']})\n"
+    + "rc=$?\n"
+    + f'printf "%s\\n" "$rc" > {shlex.quote(str(rc_f))}\n'
+    + "exit $rc\n"
+)
+os.chmod(run_f, 0o700)
+
+with log_f.open("wb") as lf:
+    proc = subprocess.Popen(
+        ["bash", str(run_f)],
+        stdin=subprocess.DEVNULL,
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+meta = {
+    "job_id": d["job_id"],
+    "node": d["node"],
+    "pid": proc.pid,
+    "pgid": proc.pid,
+    "command": d["command"],
+    "cwd": d["cwd"],
+    "started_at": d["started_at"],
+    "log_path": str(log_f),
+}
+meta_f.write_text(json.dumps(meta, indent=2) + "\n")
+print(json.dumps(meta))
+"""
+        proc = ssh_run(cfg, node, "python3 -c " + shlex.quote(remote_py), timeout=30, input_text=json.dumps(payload))
+        if proc.returncode != 0:
+            die(f"Failed to start job on {node['name']}: {proc.stderr or proc.stdout}")
+        meta = json.loads(proc.stdout.strip().splitlines()[-1])
+        if args.json:
+            print(json.dumps(meta, indent=2))
+        else:
+            print(f"[OK] started {meta['job_id']} on {meta['node']} (pid={meta['pid']}, log={meta['log_path']})")
+        return
+
+    if action == "list":
+        nodes = [n for n in resolve_targets(cfg, args.targets or "all") if not n.get("client_only")]
+        remote_py = r"""
+import json, os, pathlib, time
+root = pathlib.Path.home() / ".fleet" / "jobs"
+jobs = []
+if root.exists():
+    for d in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[:50]:
+        mf = d / "meta.json"
+        if not mf.exists():
+            continue
+        try:
+            m = json.loads(mf.read_text())
+        except Exception:
+            continue
+        rc_f = d / "exit_code"
+        pid = int(m.get("pid", -1))
+        alive = False
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except OSError:
+                alive = False
+        if rc_f.exists():
+            try:
+                rc = int(rc_f.read_text().strip())
+            except ValueError:
+                rc = -1
+            status = "done" if rc == 0 else ("killed" if (d / "killed").exists() else "failed")
+        elif alive:
+            rc = None
+            status = "running"
+        else:
+            rc = None
+            status = "killed" if (d / "killed").exists() else "exited"
+        log_f = d / "output.log"
+        m["status"] = status
+        m["exit_code"] = rc
+        m["log_bytes"] = log_f.stat().st_size if log_f.exists() else 0
+        jobs.append(m)
+print(json.dumps(jobs))
+"""
+        all_jobs: list[dict[str, Any]] = []
+
+        def list_one(n: dict[str, Any]) -> list[dict[str, Any]]:
+            p = ssh_run(cfg, n, "python3 -c " + shlex.quote(remote_py), timeout=15)
+            if p.returncode == 0 and p.stdout.strip():
+                try:
+                    return json.loads(p.stdout.strip().splitlines()[-1])
+                except Exception:
+                    return []
+            return []
+
+        with ThreadPoolExecutor(max_workers=min(16, max(1, len(nodes)))) as ex:
+            for res in ex.map(list_one, nodes):
+                all_jobs.extend(res)
+        all_jobs.sort(key=lambda j: j.get("started_at", ""), reverse=True)
+        if args.json:
+            print(json.dumps({"jobs": all_jobs}, indent=2))
+        else:
+            if not all_jobs:
+                print("No fleet jobs recorded.")
+                return
+            print(f"{'JOB_ID':<28} {'NODE':<12} {'STATUS':<9} {'RC':<5} {'LOG_B':<8} {'COMMAND'}")
+            print("-" * 96)
+            for j in all_jobs:
+                rc_s = "-" if j["exit_code"] is None else str(j["exit_code"])
+                print(f"{j['job_id']:<28} {j['node']:<12} {j['status']:<9} {rc_s:<5} {j['log_bytes']:<8} {j['command'][:40]}")
+        return
+
+    node = find_node(cfg, args.node)
+    if not node:
+        die(f"Unknown node '{args.node}'.")
+
+    if action == "status":
+        remote_py = f"""
+import json, os, pathlib
+d = pathlib.Path.home() / ".fleet" / "jobs" / {args.job_id!r}
+mf = d / "meta.json"
+if not mf.exists():
+    raise SystemExit("Job not found")
+m = json.loads(mf.read_text())
+rc_f = d / "exit_code"
+pid = int(m.get("pid", -1))
+alive = False
+if pid > 0:
+    try:
+        os.kill(pid, 0)
+        alive = True
+    except OSError:
+        alive = False
+if rc_f.exists():
+    rc = int(rc_f.read_text().strip())
+    status = "done" if rc == 0 else ("killed" if (d / "killed").exists() else "failed")
+elif alive:
+    rc = None
+    status = "running"
+else:
+    rc = None
+    status = "killed" if (d / "killed").exists() else "exited"
+log_f = d / "output.log"
+tail = log_f.read_text(errors="replace").splitlines()[-10:] if log_f.exists() else []
+m.update({{"status": status, "exit_code": rc, "log_bytes": log_f.stat().st_size if log_f.exists() else 0, "tail": tail}})
+print(json.dumps(m))
+"""
+        proc = ssh_run(cfg, node, "python3 -c " + shlex.quote(remote_py), timeout=15)
+        if proc.returncode != 0:
+            die(proc.stderr.strip() or f"Job '{args.job_id}' not found on {node['name']}.")
+        info = json.loads(proc.stdout.strip().splitlines()[-1])
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"{info['job_id']} on {info['node']}: status={info['status']} pid={info['pid']} exit_code={info['exit_code']} ({info['log_bytes']} B)")
+            for ln in info.get("tail", []):
+                print("  " + ln)
+        return
+
+    if action == "logs":
+        remote_py = f"""
+import pathlib
+lf = pathlib.Path.home() / ".fleet" / "jobs" / {args.job_id!r} / "output.log"
+if not lf.exists():
+    raise SystemExit("Job log not found")
+lines = lf.read_text(errors="replace").splitlines()
+for ln in lines[-{int(args.tail)}:]:
+    print(ln)
+"""
+        proc = ssh_run(cfg, node, "python3 -c " + shlex.quote(remote_py), timeout=20)
+        if proc.returncode != 0:
+            die(proc.stderr.strip() or f"Log not found for '{args.job_id}' on {node['name']}.")
+        sys.stdout.write(proc.stdout)
+        return
+
+    if action == "kill":
+        sig_name = args.signal.upper()
+        if sig_name not in ("TERM", "KILL", "INT"):
+            die("Signal must be TERM, KILL, or INT.")
+        remote_py = f"""
+import json, os, pathlib, signal
+d = pathlib.Path.home() / ".fleet" / "jobs" / {args.job_id!r}
+mf = d / "meta.json"
+if not mf.exists():
+    raise SystemExit("Job not found")
+m = json.loads(mf.read_text())
+pgid = int(m.get("pgid") or m.get("pid") or -1)
+(d / "killed").write_text("1\\n")
+sig = getattr(signal, "SIG" + {sig_name!r})
+sent = False
+if pgid > 0:
+    try:
+        os.killpg(pgid, sig)
+        sent = True
+    except ProcessLookupError:
+        sent = False
+print(json.dumps({{"job_id": m["job_id"], "node": m["node"], "pgid": pgid, "signal": {sig_name!r}, "signaled": sent}}))
+"""
+        proc = ssh_run(cfg, node, "python3 -c " + shlex.quote(remote_py), timeout=15)
+        if proc.returncode != 0:
+            die(proc.stderr.strip() or f"Failed to kill '{args.job_id}' on {node['name']}.")
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"[OK] sent SIG{res['signal']} to {res['job_id']} on {res['node']} (pgid={res['pgid']}, signaled={res['signaled']})")
+
+
+# ---------------------------------------------------------------------------
+# File Sync (copy / pull), Add / Remove, Bench & Doctor
+# ---------------------------------------------------------------------------
+
+
+def rsync_ssh_cmd(node: dict[str, Any]) -> str:
+    port = int(node.get("ssh_port", DEFAULT_SSH_PORT))
+    key, cert = (candidate_keys(node) or [(None, None)])[0]
+    parts = ["ssh", "-p", str(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
+    if key:
+        parts.extend(["-i", shlex.quote(key), "-o", "IdentitiesOnly=yes"])
+    if cert:
+        parts.extend(["-o", f"CertificateFile={shlex.quote(cert)}"])
+    return " ".join(parts)
+
+
 def cmd_copy(args: argparse.Namespace) -> None:
     cfg = load_config()
     if ":" not in args.dest:
         die("Destination must be <target>:<remote_path> (e.g., worker-1:/tmp/ or workers:/tmp/).")
     target_spec, remote_path = args.dest.split(":", 1)
-    nodes = resolve_targets(cfg, target_spec)
-    key = str(FLEET_KEY) if FLEET_KEY.exists() else candidate_keys()[0]
+    nodes = [n for n in resolve_targets(cfg, target_spec) if not n.get("client_only")]
 
     def copy_one(n: dict[str, Any]) -> dict[str, Any]:
         if is_local_node(n):
             p = run_local(["rsync", "-az", args.src, remote_path], timeout=args.timeout)
             return {"node": n["name"], "returncode": p.returncode, "stderr": p.stderr}
         host = pick_ssh_host(cfg, n, args.via)
-        port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
         user = n.get("ssh_user", DEFAULT_SSH_USER)
-        ssh_e = f"ssh -p {port} -i {shlex.quote(key)} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-        cmd = ["rsync", "-az", "-e", ssh_e]
+        cmd = ["rsync", "-az", "-e", rsync_ssh_cmd(n)]
         if args.delete:
             cmd.append("--delete")
         for ex_pat in args.exclude or []:
@@ -1278,7 +2520,7 @@ def cmd_copy(args: argparse.Namespace) -> None:
         return {"node": n["name"], "mesh_ip": n["mesh_ip"], "returncode": p.returncode, "stderr": p.stderr.strip()}
 
     results: list[dict[str, Any]] = []
-    workers = min(16, len(nodes)) if args.parallel else 1
+    workers = min(16, max(1, len(nodes))) if args.parallel else 1
     with ThreadPoolExecutor(max_workers=workers) as ex:
         for r in ex.map(copy_one, nodes):
             results.append(r)
@@ -1301,30 +2543,35 @@ def cmd_pull(args: argparse.Namespace) -> None:
     n = find_node(cfg, node_spec)
     if not n:
         die(f"Unknown node '{node_spec}'.")
-    key = str(FLEET_KEY) if FLEET_KEY.exists() else candidate_keys(n)[0]
     host = pick_ssh_host(cfg, n, args.via)
-    port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
     user = n.get("ssh_user", DEFAULT_SSH_USER)
-    ssh_e = f"ssh -p {port} -i {shlex.quote(key)} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-    p = run_local(["rsync", "-az", "-e", ssh_e, f"{user}@{host}:{remote_path}", args.dest], timeout=args.timeout)
+    p = run_local(["rsync", "-az", "-e", rsync_ssh_cmd(n), f"{user}@{host}:{remote_path}", args.dest], timeout=args.timeout)
     if p.returncode != 0:
         die(p.stderr.strip() or f"rsync failed ({p.returncode})")
-    print(f"[OK] pulled {n['name']}:{remote_path} -> {args.dest}")
+    if args.json:
+        print(json.dumps({"ok": True, "node": n["name"], "src": remote_path, "dest": args.dest}, indent=2))
+    else:
+        print(f"[OK] pulled {n['name']}:{remote_path} -> {args.dest}")
 
 
 def cmd_add(args: argparse.Namespace) -> None:
-    _, fleet_pub = ensure_fleet_ssh_key()
+    _, ca_pub = ensure_ca_key()
     if CONFIG_PATH.exists():
         cfg = load_config()
+        cfg["mesh"]["ca_pubkey"] = ca_pub
     else:
         cfg = {
-            "version": 1,
+            "version": 2,
             "mesh": {
                 "interface": DEFAULT_IFACE,
                 "subnet": DEFAULT_SUBNET,
                 "domain": DEFAULT_DOMAIN,
                 "wg_port": DEFAULT_WG_PORT,
-                "ssh_key_path": "~/.fleet/keys/fleet_ed25519",
+                "topology": DEFAULT_TOPOLOGY,
+                "cert_ttl": DEFAULT_CERT_TTL,
+                "preshared_keys": True,
+                "ca_pubkey": ca_pub,
+                "ssh_key_path": "~/.fleet/keys/node_ed25519",
             },
             "controller": args.name if args.role == "controller" else "",
             "nodes": [],
@@ -1335,23 +2582,28 @@ def cmd_add(args: argparse.Namespace) -> None:
         port = args.port
     existing = find_node(cfg, args.name) or find_node(cfg, host)
     local_check = host in local_ips() or host in ("localhost", "127.0.0.1") or args.local
-    iface = cfg.get("mesh", {}).get("interface", DEFAULT_IFACE)
-    probe = probe_and_bootstrap_node(user, host, port, args.key, fleet_pub, iface=iface, is_local=local_check)
+    iface = cfg["mesh"]["interface"]
+    probe = probe_and_bootstrap_node(user, host, port, args.key, ca_pub, iface=iface, is_local=local_check)
 
     aliases = [a.strip() for a in (args.alias or "").split(",") if a.strip()]
     if probe["hostname"] and probe["hostname"] != args.name and probe["hostname"] not in aliases:
         aliases.append(probe["hostname"])
     tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+    relay_flag = bool(args.relay or args.role in ("controller", "relay")) and not args.nat
 
     if existing:
         existing["name"] = args.name
         existing["hostname"] = probe["hostname"]
-        existing["public_ip"] = host
+        existing["public_ip"] = "" if args.nat else host
         existing["ssh_user"] = user
         existing["ssh_port"] = port
         existing["wg_port"] = args.wg_port
         existing["wg_pubkey"] = probe["wg_pubkey"]
+        existing["ssh_pubkey"] = probe["ssh_pubkey"]
         existing["role"] = args.role or existing.get("role", "worker")
+        existing["relay"] = relay_flag
+        existing["nat"] = bool(args.nat)
+        existing["zone"] = args.zone or existing.get("zone", "default")
         if aliases:
             existing["aliases"] = sorted(set(existing.get("aliases", []) + aliases))
         if tags:
@@ -1366,13 +2618,17 @@ def cmd_add(args: argparse.Namespace) -> None:
             "name": args.name,
             "hostname": probe["hostname"],
             "aliases": aliases,
-            "public_ip": host,
+            "public_ip": "" if args.nat else host,
             "ssh_user": user,
             "ssh_port": port,
             "mesh_ip": mesh_ip,
             "wg_port": args.wg_port,
             "wg_pubkey": probe["wg_pubkey"],
+            "ssh_pubkey": probe["ssh_pubkey"],
             "role": args.role,
+            "relay": relay_flag,
+            "nat": bool(args.nat),
+            "zone": args.zone,
             "tags": tags,
             "bootstrap_key": probe["bootstrap_key"],
             "specs": probe["specs"],
@@ -1383,7 +2639,7 @@ def cmd_add(args: argparse.Namespace) -> None:
         action = "added"
 
     save_config(cfg)
-    print(f"[OK] {action} node '{node['name']}' ({node['public_ip']}:{port} -> mesh {node['mesh_ip']}, {probe['specs']['cpus']}c/{probe['specs']['ram_gb']}G)")
+    print(f"[OK] {action} node '{node['name']}' ({host}:{port} -> mesh {node['mesh_ip']}, zone={node['zone']}, {probe['specs']['cpus']}c/{probe['specs']['ram_gb']}G)")
     if not args.no_sync:
         cmd_sync(argparse.Namespace(nodes=None, via="public", json=args.json))
 
@@ -1396,15 +2652,68 @@ def cmd_remove(args: argparse.Namespace) -> None:
     if n.get("role") == "controller" and not args.force:
         die("Refusing to remove controller node without --force.")
     cfg["nodes"] = [x for x in cfg["nodes"] if x["name"] != n["name"]]
+    if args.rotate_ca:
+        _, ca_pub = ensure_ca_key(rotate=True)
+        cfg["mesh"]["ca_pubkey"] = ca_pub
     save_config(cfg)
-    print(f"[OK] removed '{n['name']}' from {CONFIG_PATH}")
+    ensure_all_pair_psks(cfg)
+    print(f"[OK] removed '{n['name']}' from {CONFIG_PATH}" + (" (CA rotated)" if args.rotate_ca else ""))
     if not args.no_sync and cfg["nodes"]:
-        cmd_sync(argparse.Namespace(nodes=None, via="public", json=args.json))
+        cmd_sync(argparse.Namespace(nodes=None, via="auto", json=args.json))
+
+
+def cmd_bench(args: argparse.Namespace) -> None:
+    """Measure mesh WireGuard ICMP latency, SSH control-socket latency, and parallel fan-out time."""
+    cfg = load_config()
+    nodes = [n for n in resolve_targets(cfg, args.targets or "all") if not n.get("client_only")]
+    count = max(1, min(20, args.count))
+
+    def bench_one(n: dict[str, Any]) -> dict[str, Any]:
+        rtts: list[float] = []
+        if not is_local_node(n):
+            p = run_local(["ping", "-c", str(count), "-i", "0.2", "-W", "2", n["mesh_ip"]], timeout=15)
+            for m in re.finditer(r"time=([0-9.]+)\s*ms", p.stdout):
+                rtts.append(float(m.group(1)))
+        else:
+            rtts = [0.0]
+
+        ssh_ms: list[float] = []
+        for _ in range(min(3, count)):
+            t0 = time.monotonic()
+            sp = ssh_run(cfg, n, "true", via="auto", timeout=10)
+            if sp.returncode == 0:
+                ssh_ms.append(round((time.monotonic() - t0) * 1000.0, 2))
+        s_rtts = sorted(rtts)
+        p95_idx = min(len(s_rtts) - 1, max(0, int((0.95 * len(s_rtts)) + 0.999999) - 1)) if s_rtts else 0
+        return {
+            "node": n["name"],
+            "mesh_ip": n["mesh_ip"],
+            "ping_avg_ms": round(statistics.mean(s_rtts), 2) if s_rtts else None,
+            "ping_p95_ms": round(s_rtts[p95_idx], 2) if s_rtts else None,
+            "ssh_avg_ms": round(statistics.mean(ssh_ms), 2) if ssh_ms else None,
+        }
+
+    t_fan = time.monotonic()
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(nodes)))) as ex:
+        rows = list(ex.map(bench_one, nodes))
+    fanout_ms = round((time.monotonic() - t_fan) * 1000.0, 1)
+
+    if args.json:
+        print(json.dumps({"count": count, "total_parallel_ms": fanout_ms, "nodes": rows}, indent=2))
+    else:
+        print(f"Fleet Mesh Benchmark ({len(rows)} nodes, {count} probes/node, total parallel {fanout_ms}ms)")
+        print(f"{'NODE':<12} {'MESH_IP':<13} {'WG_PING_AVG':<13} {'WG_PING_P95':<13} {'SSH_EXEC_AVG'}")
+        print("-" * 68)
+        for r in rows:
+            pa = f"{r['ping_avg_ms']}ms" if r["ping_avg_ms"] is not None else "n/a"
+            p95 = f"{r['ping_p95_ms']}ms" if r["ping_p95_ms"] is not None else "n/a"
+            sa = f"{r['ssh_avg_ms']}ms" if r["ssh_avg_ms"] is not None else "FAIL"
+            print(f"{r['node']:<12} {r['mesh_ip']:<13} {pa:<13} {p95:<13} {sa}")
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
     cfg = load_config()
-    nodes = cfg["nodes"]
+    nodes = [n for n in cfg["nodes"] if not n.get("client_only")]
     peers_json = json.dumps([
         {
             "name": n["name"],
@@ -1414,7 +2723,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         }
         for n in nodes
     ])
-    iface = cfg.get("mesh", {}).get("interface", DEFAULT_IFACE)
+    iface = cfg["mesh"]["interface"]
 
     def check_from(src: dict[str, Any]) -> dict[str, Any]:
         remote_py = f"""
@@ -1468,7 +2777,7 @@ print(json.dumps({{'src': src_name, 'wg_up': wg_up, 'peers': out}}))
         print(json.dumps({"ok_links": ok_links, "total_links": total_links, "all_ok": ok_links == total_links, "matrix": matrix}, indent=2))
     else:
         names = [n["name"] for n in nodes]
-        print(f"Full N×N Mesh Doctor ({iface}): {ok_links}/{total_links} directed peer links PASS (WireGuard ICMP + passwordless SSH)")
+        print(f"Full N×N Mesh Doctor ({iface}): {ok_links}/{total_links} directed peer links PASS (WireGuard ICMP + CA-cert SSH)")
         corner = "FROM \\ TO"
         header = f"{corner:<12} " + " ".join(f"{nm:<10}" for nm in names)
         print(header)
@@ -1492,65 +2801,112 @@ print(json.dumps({{'src': src_name, 'wg_up': wg_up, 'peers': out}}))
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="fleet", description="Scalable full-mesh WireGuard + SSH fleet manager")
+    p = argparse.ArgumentParser(prog="fleet", description="Scalable zero-trust WireGuard + SSH mesh manager")
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
-    pi = sub.add_parser("init", help="Initialize the local host as the fleet controller node")
+    pi = sub.add_parser("init", help="Initialize the local host as the fleet controller + OpenSSH CA")
     pi.add_argument("--name", default="controller", help="Controller node name (default: controller)")
     pi.add_argument("--public-ip", help="Override detected public IPv4 address")
     pi.add_argument("--user", help=f"SSH username (default: {DEFAULT_SSH_USER})")
-    pi.add_argument("--ssh-port", type=int, default=DEFAULT_SSH_PORT, help=f"SSH port (default: {DEFAULT_SSH_PORT})")
-    pi.add_argument("--subnet", default=DEFAULT_SUBNET, help=f"Mesh CIDR subnet (default: {DEFAULT_SUBNET})")
-    pi.add_argument("--iface", default=DEFAULT_IFACE, help=f"WireGuard interface (default: {DEFAULT_IFACE})")
-    pi.add_argument("--domain", default=DEFAULT_DOMAIN, help=f"Private DNS suffix (default: {DEFAULT_DOMAIN})")
-    pi.add_argument("--wg-port", type=int, default=DEFAULT_WG_PORT, help=f"WireGuard UDP port (default: {DEFAULT_WG_PORT})")
-    pi.add_argument("--mesh-ip", help="Explicit controller mesh IP (default: first IP in subnet)")
+    pi.add_argument("--ssh-port", type=int, default=DEFAULT_SSH_PORT)
+    pi.add_argument("--subnet", default=DEFAULT_SUBNET)
+    pi.add_argument("--iface", default=DEFAULT_IFACE)
+    pi.add_argument("--domain", default=DEFAULT_DOMAIN)
+    pi.add_argument("--wg-port", type=int, default=DEFAULT_WG_PORT)
+    pi.add_argument("--topology", choices=VALID_TOPOLOGIES, default=DEFAULT_TOPOLOGY)
+    pi.add_argument("--cert-ttl", default=DEFAULT_CERT_TTL, help="OpenSSH CA certificate TTL (default: 30d)")
+    pi.add_argument("--zone", default="default", help="Region/zone label for hybrid topology")
+    pi.add_argument("--mesh-ip", help="Explicit controller mesh IP")
     pi.add_argument("--alias", help="Comma-separated extra aliases")
-    pi.add_argument("--tags", default="controller", help="Comma-separated tags")
-    pi.add_argument("--force", action="store_true", help="Overwrite existing fleet.json")
-    pi.add_argument("--no-sync", action="store_true", help="Skip immediate sync")
+    pi.add_argument("--tags", default="controller")
+    pi.add_argument("--force", action="store_true")
+    pi.add_argument("--no-sync", action="store_true")
     pi.add_argument("--json", action="store_true")
     pi.set_defaults(func=cmd_init)
 
     pl = sub.add_parser("list", help="List all fleet mesh nodes")
-    pl.add_argument("--tag", help="Filter by tag")
-    pl.add_argument("--role", help="Filter by role (controller|worker)")
+    pl.add_argument("--tag")
+    pl.add_argument("--role")
+    pl.add_argument("--zone")
     pl.add_argument("--json", action="store_true")
     pl.set_defaults(func=cmd_list)
 
     ps = sub.add_parser("status", help="Live parallel health & resource telemetry across the mesh")
-    ps.add_argument("targets", nargs="?", default="all", help="all|workers|controller|@tag|node1,node2")
-    ps.add_argument("--tag", help="Filter by tag")
-    ps.add_argument("--role", help="Filter by role")
+    ps.add_argument("targets", nargs="?", default="all")
+    ps.add_argument("--tag")
+    ps.add_argument("--role")
+    ps.add_argument("--zone")
     ps.add_argument("--timeout", type=int, default=10)
     ps.add_argument("--json", action="store_true")
     ps.set_defaults(func=cmd_status)
 
     pp = sub.add_parser("pick", help="Select least-loaded healthy server(s) for scheduling")
-    pp.add_argument("--tag", help="Filter by tag")
-    pp.add_argument("--role", default="worker", help="Role filter (default: worker; pass '' for any)")
+    pp.add_argument("--tag")
+    pp.add_argument("--role", default="worker")
+    pp.add_argument("--zone")
     pp.add_argument("--min-ram-gb", type=float, default=2.0)
     pp.add_argument("--min-disk-gb", type=float, default=10.0)
-    pp.add_argument("--exclude", help="Comma-separated node names to exclude")
+    pp.add_argument("--exclude")
     pp.add_argument("-n", "--count", type=int, default=1)
     pp.add_argument("--json", action="store_true")
     pp.set_defaults(func=cmd_pick)
 
     pe = sub.add_parser("exec", help="Execute a command on one, tagged, or all fleet nodes")
-    pe.add_argument("target", help="node|alias|n1,n2|all|workers|controller|@tag")
-    pe.add_argument("--tag", help="Additional tag filter")
-    pe.add_argument("--role", help="Additional role filter")
-    pe.add_argument("-p", "--parallel", action="store_true", default=True, help="Run in parallel (default)")
-    pe.add_argument("--serial", action="store_false", dest="parallel", help="Run sequentially")
+    pe.add_argument("target", help="node|alias|n1,n2|all|workers|relays|controller|@tag|zone:<z>")
+    pe.add_argument("--tag")
+    pe.add_argument("--role")
+    pe.add_argument("--zone")
+    pe.add_argument("-p", "--parallel", action="store_true", default=True)
+    pe.add_argument("--serial", action="store_false", dest="parallel")
+    pe.add_argument("--stream", action="store_true", help="Stream live prefixed stdout/stderr in real time")
     pe.add_argument("--via", choices=["auto", "mesh", "public"], default="auto")
     pe.add_argument("--timeout", type=int, default=120)
     pe.add_argument("--json", action="store_true")
-    pe.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (prefix with --)")
+    pe.add_argument("cmd", nargs="*")
     pe.set_defaults(func=cmd_exec)
 
+    pj = sub.add_parser("job", help="Manage detached background jobs across the fleet")
+    jsub = pj.add_subparsers(dest="job_cmd", required=True)
+
+    pjs = jsub.add_parser("start", help="Launch a detached background job on a node (or 'auto' via fleet pick)")
+    pjs.add_argument("target", help="Node name, alias, or 'auto'")
+    pjs.add_argument("--name", help="Optional custom job ID")
+    pjs.add_argument("--cwd", help="Working directory on target host")
+    pjs.add_argument("--tag", help="Tag filter when target='auto'")
+    pjs.add_argument("--role", help="Role filter when target='auto'")
+    pjs.add_argument("--zone", help="Zone filter when target='auto'")
+    pjs.add_argument("--json", action="store_true")
+    pjs.add_argument("cmd", nargs="*")
+    pjs.set_defaults(func=cmd_job)
+
+    pjl = jsub.add_parser("list", help="List running & recent jobs across fleet nodes")
+    pjl.add_argument("targets", nargs="?", default="all")
+    pjl.add_argument("--json", action="store_true")
+    pjl.set_defaults(func=cmd_job)
+
+    pjst = jsub.add_parser("status", help="Inspect job status, exit code, and recent log tail")
+    pjst.add_argument("node")
+    pjst.add_argument("job_id")
+    pjst.add_argument("--json", action="store_true")
+    pjst.set_defaults(func=cmd_job)
+
+    pjlg = jsub.add_parser("logs", help="Fetch output logs for a background job")
+    pjlg.add_argument("node")
+    pjlg.add_argument("job_id")
+    pjlg.add_argument("--tail", type=int, default=100)
+    pjlg.set_defaults(func=cmd_job)
+
+    pjk = jsub.add_parser("kill", help="Terminate a running background job process group")
+    pjk.add_argument("node")
+    pjk.add_argument("job_id")
+    pjk.add_argument("--signal", default="TERM", choices=["TERM", "KILL", "INT"])
+    pjk.add_argument("--json", action="store_true")
+    pjk.set_defaults(func=cmd_job)
+
     pc = sub.add_parser("copy", help="Parallel rsync copy to one or many mesh nodes")
-    pc.add_argument("src", help="Local file or directory")
-    pc.add_argument("dest", help="<target>:<remote_path> (e.g. worker-1:/tmp/ or workers:/tmp/)")
+    pc.add_argument("src")
+    pc.add_argument("dest")
     pc.add_argument("-p", "--parallel", action="store_true", default=True)
     pc.add_argument("--delete", action="store_true")
     pc.add_argument("--exclude", action="append", default=[])
@@ -1560,42 +2916,93 @@ def build_parser() -> argparse.ArgumentParser:
     pc.set_defaults(func=cmd_copy)
 
     ppl = sub.add_parser("pull", help="Fast rsync pull from a fleet node")
-    ppl.add_argument("src", help="<node>:<remote_path>")
-    ppl.add_argument("dest", help="Local destination")
+    ppl.add_argument("src")
+    ppl.add_argument("dest")
     ppl.add_argument("--via", choices=["auto", "mesh", "public"], default="auto")
     ppl.add_argument("--timeout", type=int, default=300)
+    ppl.add_argument("--json", action="store_true")
     ppl.set_defaults(func=cmd_pull)
 
-    pa = sub.add_parser("add", help="Onboard a server into the full N×N WireGuard + SSH mesh")
-    pa.add_argument("name", help="Short canonical node name (e.g. worker-1, gpu-1)")
-    pa.add_argument("target", help="[user@]host[:port] (e.g. ubuntu@203.0.113.10:22)")
-    pa.add_argument("--port", type=int, help="Override SSH port")
-    pa.add_argument("--alias", help="Comma-separated extra aliases")
-    pa.add_argument("--tags", default="worker", help="Comma-separated tags (e.g. worker,build,gpu)")
-    pa.add_argument("--role", default="worker", choices=["controller", "worker"])
-    pa.add_argument("--key", help="Initial bootstrap SSH private key path")
+    pa = sub.add_parser("add", help="Onboard a server into the encrypted WireGuard + CA-SSH mesh")
+    pa.add_argument("name")
+    pa.add_argument("target", help="[user@]host[:port]")
+    pa.add_argument("--port", type=int)
+    pa.add_argument("--alias")
+    pa.add_argument("--tags", default="worker")
+    pa.add_argument("--role", default="worker", choices=["controller", "relay", "worker"])
+    pa.add_argument("--relay", action="store_true", help="Enable WireGuard relay forwarding on this node")
+    pa.add_argument("--nat", action="store_true", help="Mark node as behind NAT/firewall (routes via relay)")
+    pa.add_argument("--zone", default="default", help="Region/zone label for hybrid topology")
+    pa.add_argument("--key")
     pa.add_argument("--wg-port", type=int, default=DEFAULT_WG_PORT)
-    pa.add_argument("--mesh-ip", help="Explicit mesh IP (default: auto-allocated in subnet)")
-    pa.add_argument("--local", action="store_true", help="Mark target as the current local machine")
-    pa.add_argument("--no-sync", action="store_true", help="Do not run fleet sync immediately")
+    pa.add_argument("--mesh-ip")
+    pa.add_argument("--local", action="store_true")
+    pa.add_argument("--no-sync", action="store_true")
     pa.add_argument("--json", action="store_true")
     pa.set_defaults(func=cmd_add)
 
+    pac = sub.add_parser("add-client", help="Generate a WireGuard .conf for a NAT laptop/mobile peer (no SSH needed)")
+    pac.add_argument("name")
+    pac.add_argument("--out", help="Write client WireGuard .conf to path (mode 0600)")
+    pac.add_argument("--zone", default="default")
+    pac.add_argument("--alias")
+    pac.add_argument("--tags", default="")
+    pac.add_argument("--user")
+    pac.add_argument("--ssh-port", type=int, default=DEFAULT_SSH_PORT)
+    pac.add_argument("--mesh-ip")
+    pac.add_argument("--no-sync", action="store_true")
+    pac.set_defaults(func=cmd_add_client)
+
+    pex = sub.add_parser("export-wg", help="Render WireGuard .conf for any node in the inventory")
+    pex.add_argument("name")
+    pex.add_argument("--out")
+    pex.add_argument("--private-key")
+    pex.set_defaults(func=cmd_export_wg)
+
     pr = sub.add_parser("remove", help="Remove a node from fleet.json and re-sync peers")
-    pr.add_argument("name", help="Node name or alias")
+    pr.add_argument("name")
+    pr.add_argument("--rotate-ca", action="store_true", help="Immediately rotate OpenSSH CA to revoke removed node's cert")
     pr.add_argument("--force", action="store_true")
     pr.add_argument("--no-sync", action="store_true")
     pr.add_argument("--json", action="store_true")
     pr.set_defaults(func=cmd_remove)
 
-    psy = sub.add_parser("sync", help="Converge WireGuard mesh, /etc/hosts, SSH config, keys, CLI & skills across all nodes")
-    psy.add_argument("--nodes", help="Optional subset of nodes to sync")
+    pt = sub.add_parser("topology", help="Inspect or switch mesh topology (full | hub-spoke | hybrid)")
+    pt.add_argument("action", choices=["show", "set"])
+    pt.add_argument("mode", nargs="?", choices=VALID_TOPOLOGIES)
+    pt.add_argument("--no-sync", action="store_true")
+    pt.add_argument("--json", action="store_true")
+    pt.set_defaults(func=cmd_topology)
+
+    prk = sub.add_parser("rotate-keys", help="Zero-downtime rotation of OpenSSH CA, per-node SSH keys, WG keys, and PSKs")
+    prk.add_argument("--ca", action="store_true", help="Rotate OpenSSH User CA & re-sign all node certificates")
+    prk.add_argument("--ssh", action="store_true", help="Rotate every node's isolated ed25519 SSH keypair")
+    prk.add_argument("--wg", action="store_true", help="Rotate every node's WireGuard keypair")
+    prk.add_argument("--psk", action="store_true", help="Rotate all pairwise post-quantum WireGuard PresharedKeys")
+    prk.add_argument("--all", action="store_true", help="Rotate CA, per-node SSH keys, WG keys, and PSKs")
+    prk.add_argument("--ttl", help="Optional new CA certificate TTL (e.g. 7d, 30d)")
+    prk.add_argument("--json", action="store_true")
+    prk.set_defaults(func=cmd_rotate_keys)
+
+    pau = sub.add_parser("audit", help="Run zero-trust security, permission, cert, PSK, and topology invariant checks")
+    pau.add_argument("--deep", action="store_true", help="Also verify CA isolation, cert validity, and active kernel WG PSKs on every remote node")
+    pau.add_argument("--json", action="store_true")
+    pau.set_defaults(func=cmd_audit)
+
+    pb = sub.add_parser("bench", help="Benchmark mesh WireGuard ICMP RTT, SSH latency, and parallel fan-out speed")
+    pb.add_argument("targets", nargs="?", default="all")
+    pb.add_argument("-c", "--count", type=int, default=5)
+    pb.add_argument("--json", action="store_true")
+    pb.set_defaults(func=cmd_bench)
+
+    psy = sub.add_parser("sync", help="Converge WireGuard mesh, CA certs, /etc/hosts, SSH config, CLI & skills across all nodes")
+    psy.add_argument("--nodes")
     psy.add_argument("--via", choices=["public", "mesh", "auto"], default="public")
     psy.add_argument("--json", action="store_true")
     psy.set_defaults(func=cmd_sync)
 
     pra = sub.add_parser("register-agents", help="Register fleet-mesh MCP & skills for Claude Code, Codex, Gemini CLI & Antigravity")
-    pra.add_argument("--mcp-bin", help="Explicit path to fleet-mcp binary")
+    pra.add_argument("--mcp-bin")
     pra.add_argument("--json", action="store_true")
     pra.set_defaults(func=cmd_register_agents)
 
@@ -1606,9 +3013,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    extra_cmd: list[str] | None = None
+    if "--" in raw:
+        idx = raw.index("--")
+        raw, extra_cmd = raw[:idx], raw[idx + 1 :]
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(raw)
+    if extra_cmd is not None:
+        if hasattr(args, "cmd"):
+            args.cmd = list(args.cmd) + extra_cmd
+        else:
+            die(f"Unexpected '--' arguments for subcommand '{args.subcmd}'.")
     args.func(args)
 
 
