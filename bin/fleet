@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-fleet — Zero-dependency full-mesh WireGuard + SSH cluster manager for humans
+fleet — Zero-dependency zero-trust WireGuard + SSH cluster manager for humans
 and AI coding agents (Claude Code, Codex, Gemini CLI, Antigravity).
 
 Features:
@@ -9,10 +9,17 @@ Features:
   - Scalable topologies: `full` (N×N), `hub-spoke` (O(1) worker peers, 1000+ nodes),
     and `hybrid` (full mesh per zone + inter-zone relay backbone), plus NAT/laptop
     client peers (`--nat`, `add-client`, `export-wg`).
-  - Zero-trust SSH via controller-only OpenSSH User CA + per-node isolated keys
-    (`node_ed25519` + short-lived signed certificates), zero sshd_config edits.
-  - Load-aware `pick`, parallel & streaming `exec`, parallel encrypted `copy`/`pull`,
-    detached async `job` runner, `rotate-keys`, `audit`, `bench`, and N×N `doctor`.
+  - Role-isolated zero-trust SSH via controller-only OpenSSH User CA
+    (`fleet-controller` vs `fleet-worker` principals block worker->controller
+    lateral movement, least-privilege `permit-pty` certs, source-IP `from=` lock,
+    per-node isolated keys, zero sshd_config edits).
+  - Pluggable inventory providers (`fleet providers`, `fleet import <provider>`)
+    with built-in `json:`, `csv:`, `ssh-config`, `cmd:`, and `~/.fleet/providers/*`
+    executable plugins + authoritative `ssh_host_key` pinning.
+  - Load-aware `pick`, parallel/streaming `exec` with RAM-only `--env-stdin`,
+    detached async `job` runner (`start|list|status|logs|wait|map|kill`),
+    parallel encrypted `copy`/`pull`, live `top` monitor, `auto-renew` timer,
+    `rotate-keys`, `audit`, `bench`, and N×N `doctor`.
 
 Dependencies: Python 3.10+ stdlib only (OpenSSH, WireGuard, rsync on Linux hosts).
 """
@@ -22,6 +29,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
 from datetime import datetime, timezone
 import getpass
 import ipaddress
@@ -41,13 +49,14 @@ import threading
 import time
 from typing import Any
 
-VERSION = "2.1.0"
+VERSION = "3.0.0"
 
 HOME = Path.home()
 FLEET_DIR = Path(os.environ.get("FLEET_DIR", str(HOME / ".fleet"))).expanduser()
 CONFIG_PATH = FLEET_DIR / "fleet.json"
 KEYS_DIR = FLEET_DIR / "keys"
 CA_DIR = FLEET_DIR / "ca"
+PROVIDERS_DIR = Path(os.environ.get("FLEET_PROVIDERS_DIR", str(FLEET_DIR / "providers"))).expanduser()
 CA_KEY = CA_DIR / "fleet_ca"
 CA_PUB = CA_DIR / "fleet_ca.pub"
 CA_SERIAL = CA_DIR / "serial"
@@ -68,6 +77,8 @@ DEFAULT_SSH_USER = getpass.getuser()
 DEFAULT_CERT_TTL = "30d"
 DEFAULT_TOPOLOGY = "full"
 VALID_TOPOLOGIES = ("full", "hub-spoke", "hybrid")
+ROLE_PRINCIPAL_CONTROLLER = "fleet-controller"
+ROLE_PRINCIPAL_WORKER = "fleet-worker"
 
 HOSTS_BEGIN = "# BEGIN FLEET-MESH (managed by fleet sync)"
 HOSTS_END = "# END FLEET-MESH"
@@ -158,6 +169,60 @@ def validate_safe_path_arg(val: str, label: str = "path") -> str:
     if not val or "\x00" in val or "\n" in val or "\r" in val:
         raise ValueError(f"Invalid {label}: contains control characters")
     return val
+
+
+def validate_ssh_pubkey(val: str, label: str = "SSH public key") -> str:
+    """Validate an OpenSSH public key line (keytype + base64 payload, optional safe comment)."""
+    s = str(val).strip()
+    if not s or "\n" in s or "\r" in s or "\x00" in s:
+        raise ValueError(f"Invalid {label}: empty or contains control characters")
+    parts = s.split()
+    if len(parts) < 2:
+        raise ValueError(f"Invalid {label}: expected '<keytype> <base64>'")
+    ktype, kblob = parts[0], parts[1]
+    allowed_types = (
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    )
+    if ktype not in allowed_types or not re.match(r"^[A-Za-z0-9+/=]{16,4096}$", kblob):
+        raise ValueError(f"Invalid {label}: unsupported key type or malformed base64")
+    return f"{ktype} {kblob}"
+
+
+def validate_env_name(name: str) -> str:
+    s = str(name).strip()
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s):
+        raise ValueError(f"Invalid environment variable name: {name!r}")
+    return s
+
+
+def is_controller_node(cfg: dict[str, Any], node: dict[str, Any]) -> bool:
+    ctrl_name = str(cfg.get("controller") or "")
+    return node.get("role") == "controller" or (bool(ctrl_name) and node.get("name") == ctrl_name)
+
+
+def cert_principals_for_node(cfg: dict[str, Any], node: dict[str, Any]) -> list[str]:
+    """Role-isolated OpenSSH CA principal minted on `node`'s certificate."""
+    return [ROLE_PRINCIPAL_CONTROLLER] if is_controller_node(cfg, node) else [ROLE_PRINCIPAL_WORKER]
+
+
+def authorized_ca_principals_for_node(cfg: dict[str, Any], node: dict[str, Any]) -> list[str]:
+    """OpenSSH CA principals accepted in `node`'s authorized_keys (blocks worker->controller SSH)."""
+    if is_controller_node(cfg, node):
+        return [ROLE_PRINCIPAL_CONTROLLER]
+    if cfg.get("mesh", {}).get("strict_worker_isolation", False):
+        return [ROLE_PRINCIPAL_CONTROLLER]
+    return [ROLE_PRINCIPAL_CONTROLLER, ROLE_PRINCIPAL_WORKER]
+
+
+def ssh_link_expected(cfg: dict[str, Any], src: dict[str, Any], dst: dict[str, Any]) -> bool:
+    """Return True iff `src`'s role-isolated CA cert is authorized to SSH into `dst`."""
+    return bool(set(cert_principals_for_node(cfg, src)) & set(authorized_ca_principals_for_node(cfg, dst)))
 
 
 def ca_from_sources(cfg: dict[str, Any]) -> str:
@@ -373,6 +438,19 @@ def inspect_certificate(cert_path: Path) -> dict[str, Any]:
     m = re.search(r"Signing CA:\s*\S+\s+(\S+)", out)
     if m:
         res["ca_fingerprint"] = m.group(1)
+    principals: list[str] = []
+    in_princ = False
+    for ln in out.splitlines():
+        if ln.strip().startswith("Principals:"):
+            in_princ = True
+            continue
+        if in_princ:
+            if not ln.startswith(" " * 12) and not ln.startswith("\t\t"):
+                break
+            tok = ln.strip()
+            if tok and tok != "(none)":
+                principals.append(tok)
+    res["principals"] = principals
     exts: list[str] = []
     in_ext = False
     for ln in out.splitlines():
@@ -466,6 +544,7 @@ def load_config() -> dict[str, Any]:
     cfg["mesh"].setdefault("topology", DEFAULT_TOPOLOGY)
     cfg["mesh"].setdefault("cert_ttl", DEFAULT_CERT_TTL)
     cfg["mesh"].setdefault("preshared_keys", True)
+    cfg["mesh"].setdefault("strict_worker_isolation", False)
     return cfg
 
 
@@ -1083,8 +1162,10 @@ def probe_and_bootstrap_node(
     is_local: bool = False,
     rotate_wg: bool = False,
     rotate_ssh: bool = False,
+    ca_principals: str | None = None,
 ) -> dict[str, Any]:
     """Install wireguard-tools/rsync, trust controller CA, generate per-node WG + SSH keys on-host, probe specs."""
+    principals_arg = ca_principals or f"{ROLE_PRINCIPAL_CONTROLLER},{ROLE_PRINCIPAL_WORKER}"
     script = f"""set -euo pipefail
 mkdir -p "$HOME/.ssh" "$HOME/.ssh/config.d" "$HOME/.fleet/keys" "$HOME/.local/bin"
 chmod 700 "$HOME/.ssh" "$HOME/.fleet" "$HOME/.fleet/keys"
@@ -1104,16 +1185,16 @@ NODE_PUB=$(ssh-keygen -y -f "$NODE_KEY")
 printf '%s\\n' "$NODE_PUB" > "$NODE_KEY.pub"
 chmod 644 "$NODE_KEY.pub"
 
-# Trust controller OpenSSH User CA in authorized_keys (no sshd_config edits required)
-python3 - {shlex.quote(ca_pub)} {shlex.quote(user)} <<'PY'
+# Trust controller OpenSSH User CA in authorized_keys (role-isolated principals, zero sshd_config edits)
+python3 - {shlex.quote(ca_pub)} {shlex.quote(principals_arg)} <<'PY'
 import os, pathlib, re, sys
-ca_pub, ssh_user = sys.argv[1].strip(), sys.argv[2].strip()
+ca_pub, principals = sys.argv[1].strip(), sys.argv[2].strip()
 auth_p = pathlib.Path.home() / ".ssh" / "authorized_keys"
 txt = auth_p.read_text() if auth_p.exists() else ""
 begin, end = "# BEGIN FLEET-CA (managed by fleet sync)", "# END FLEET-CA"
 pat = re.compile(re.escape(begin) + r".*?" + re.escape(end) + r"\\n?", re.S)
 cleaned = pat.sub("", txt).rstrip("\\n")
-block = f'{{begin}}\\ncert-authority,principals="{{ssh_user}}" {{ca_pub}}\\n{{end}}\\n'
+block = f'{{begin}}\\ncert-authority,principals="{{principals}}" {{ca_pub}}\\n{{end}}\\n'
 new_txt = (cleaned + "\\n\\n" if cleaned else "") + block
 auth_p.write_text(new_txt)
 os.chmod(auth_p, 0o600)
@@ -1192,6 +1273,7 @@ PY
 
 
 def collect_host_keys(cfg: dict[str, Any]) -> str:
+    """Build known_hosts entries, pinning authoritative provider `ssh_host_key` before falling back to ssh-keyscan."""
     domain = cfg.get("mesh", {}).get("domain", DEFAULT_DOMAIN)
     entries: list[str] = []
 
@@ -1201,16 +1283,29 @@ def collect_host_keys(cfg: dict[str, Any]) -> str:
         port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
         pub_ip = n["public_ip"]
         mesh_ip = n["mesh_ip"]
-        p = run_local(["ssh-keyscan", "-T", "5", "-p", str(port), "-t", "ed25519,rsa", pub_ip], timeout=15)
-        out: list[str] = []
-        if p.returncode != 0:
-            return out
         hosts = [pub_ip, mesh_ip, n["name"], f"{n['name']}.{domain}"]
         if n.get("hostname") and n["hostname"] not in hosts:
             hosts.append(n["hostname"])
         for a in n.get("aliases", []):
             if a and a not in hosts:
                 hosts.append(a)
+
+        out: list[str] = []
+        # Prefer authoritative provider-supplied host key (avoids TOFU ssh-keyscan!)
+        pinned = n.get("ssh_host_key")
+        if pinned:
+            try:
+                clean_k = validate_ssh_pubkey(pinned, "ssh_host_key")
+                for h in hosts:
+                    host_token = f"[{h}]:{port}" if port != 22 else h
+                    out.append(f"{host_token} {clean_k}")
+                return out
+            except ValueError:
+                pass
+
+        p = run_local(["ssh-keyscan", "-T", "5", "-p", str(port), "-t", "ed25519,rsa", pub_ip], timeout=15)
+        if p.returncode != 0:
+            return out
         for line in p.stdout.splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
@@ -1314,6 +1409,7 @@ def sync_single_node(
         "mesh_ip": validate_ip_addr(node["mesh_ip"], "mesh_ip"),
         "subnet_prefix": ipaddress.ip_network(cfg["mesh"]["subnet"]).prefixlen,
         "ssh_user": validate_ssh_user(node.get("ssh_user", DEFAULT_SSH_USER)),
+        "ca_principals": ",".join(authorized_ca_principals_for_node(cfg, node)),
         "ca_from": ca_from_sources(cfg),
         "relay_fwd": needs_relay_forwarding(cfg, node),
         "hosts_block": hosts_block,
@@ -1366,7 +1462,8 @@ if data.get("ca_pub"):
     kept = [ln for ln in cleaned.splitlines() if " fleet-mesh@" not in ln]
     cleaned_s = "\n".join(kept).rstrip("\n")
     from_opt = f'from="{data["ca_from"]}",' if data.get("ca_from") else ""
-    block = f'{begin}\ncert-authority,{from_opt}principals="{data["ssh_user"]}" {data["ca_pub"].strip()}\n{end}\n'
+    principals = data.get("ca_principals") or data["ssh_user"]
+    block = f'{begin}\ncert-authority,{from_opt}principals="{principals}" {data["ca_pub"].strip()}\n{end}\n'
     write_atomic(auth_p, (cleaned_s + "\n\n" if cleaned_s else "") + block, mode=0o600)
 
 # 2. ~/.ssh/config Include + config.d/fleet.conf
@@ -1560,13 +1657,23 @@ def cmd_init(args: argparse.Namespace) -> None:
             "topology": args.topology,
             "cert_ttl": args.cert_ttl,
             "preshared_keys": True,
+            "strict_worker_isolation": bool(getattr(args, "strict_worker_isolation", False)),
             "ca_pubkey": ca_pub,
             "ssh_key_path": "~/.fleet/keys/node_ed25519",
         },
         "controller": args.name,
         "nodes": [],
     }
-    probe = probe_and_bootstrap_node(user, pub_ip, port, None, ca_pub, iface=args.iface, is_local=True)
+    probe = probe_and_bootstrap_node(
+        user,
+        pub_ip,
+        port,
+        None,
+        ca_pub,
+        iface=args.iface,
+        is_local=True,
+        ca_principals=ROLE_PRINCIPAL_CONTROLLER,
+    )
     mesh_ip = args.mesh_ip or next_mesh_ip(cfg)
     aliases = [a.strip() for a in (args.alias or "").split(",") if a.strip()]
     if probe["hostname"] and probe["hostname"] != args.name and probe["hostname"] not in aliases:
@@ -1605,10 +1712,9 @@ def cmd_sync(args: argparse.Namespace) -> None:
     use_psk = bool(cfg["mesh"].get("preshared_keys", True))
     all_psks = ensure_all_pair_psks(cfg) if use_psk else {}
 
-    all_principals = sorted({n.get("ssh_user", DEFAULT_SSH_USER) for n in cfg["nodes"]})
     cert_ttl = cfg["mesh"].get("cert_ttl", DEFAULT_CERT_TTL)
 
-    # Ensure every manageable node has an isolated per-node ssh_pubkey & fresh short-lived CA cert
+    # Ensure every manageable node has an isolated per-node ssh_pubkey & role-isolated CA cert
     targets = resolve_targets(cfg, args.nodes) if args.nodes else [n for n in cfg["nodes"] if not n.get("client_only")]
     iface = cfg["mesh"]["interface"]
     node_certs: dict[str, str] = {}
@@ -1622,14 +1728,17 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 ca_pub,
                 iface=iface,
                 is_local=is_local_node(n),
+                ca_principals=",".join(authorized_ca_principals_for_node(cfg, n)),
             )
             n["ssh_pubkey"] = probe["ssh_pubkey"]
             n["wg_pubkey"] = probe["wg_pubkey"]
         if n.get("ssh_pubkey"):
-            signed = sign_node_certificate(n["name"], n["ssh_pubkey"], all_principals, ttl=cert_ttl)
+            principals = cert_principals_for_node(cfg, n)
+            signed = sign_node_certificate(n["name"], n["ssh_pubkey"], principals, ttl=cert_ttl)
             node_certs[n["name"]] = signed["cert"]
             n["cert_serial"] = signed["serial"]
             n["cert_valid_to"] = signed["valid_to"]
+            n["cert_principals"] = signed["principals"]
     save_config(cfg)
 
     hosts_block = render_hosts_block(cfg)
@@ -1646,31 +1755,38 @@ def cmd_sync(args: argparse.Namespace) -> None:
     skill_md_src = skill_md_path.read_text() if skill_md_path.exists() else None
     skill_yaml_src = skill_yaml_path.read_text() if skill_yaml_path.exists() else None
 
+    # Sync remote nodes FIRST so CA / principal transitions update remote authorized_keys
+    # before the controller overwrites its own local certificate.
+    remote_targets = [n for n in targets if not is_local_node(n)]
+    local_targets = [n for n in targets if is_local_node(n)]
     results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(16, max(1, len(targets)))) as ex:
-        futs = {
-            ex.submit(
-                sync_single_node,
-                cfg,
-                n,
-                hosts_block=hosts_block,
-                ssh_conf=ssh_conf,
-                known_hosts_block=known_hosts_block,
-                ca_pub=ca_pub,
-                node_cert=node_certs.get(n["name"], ""),
-                peer_psks=psks_for_node(all_psks, n["name"]) if use_psk else {},
-                fleet_json_str=fleet_json_str,
-                fleet_cli_src=fleet_cli_src,
-                fleet_mcp_src=fleet_mcp_src,
-                skill_md_src=skill_md_src,
-                skill_yaml_src=skill_yaml_src,
-                via=args.via,
-            ): n
-            for n in targets
-        }
-        for f in as_completed(futs):
-            name, ok, msg = f.result()
-            results.append({"node": name, "ok": ok, "detail": msg})
+    for batch in (remote_targets, local_targets):
+        if not batch:
+            continue
+        with ThreadPoolExecutor(max_workers=min(16, max(1, len(batch)))) as ex:
+            futs = {
+                ex.submit(
+                    sync_single_node,
+                    cfg,
+                    n,
+                    hosts_block=hosts_block,
+                    ssh_conf=ssh_conf,
+                    known_hosts_block=known_hosts_block,
+                    ca_pub=ca_pub,
+                    node_cert=node_certs.get(n["name"], ""),
+                    peer_psks=psks_for_node(all_psks, n["name"]) if use_psk else {},
+                    fleet_json_str=fleet_json_str,
+                    fleet_cli_src=fleet_cli_src,
+                    fleet_mcp_src=fleet_mcp_src,
+                    skill_md_src=skill_md_src,
+                    skill_yaml_src=skill_yaml_src,
+                    via=args.via,
+                ): n
+                for n in batch
+            }
+            for f in as_completed(futs):
+                name, ok, msg = f.result()
+                results.append({"node": name, "ok": ok, "detail": msg})
 
     results.sort(key=lambda r: r["node"])
     if args.json:
@@ -1713,6 +1829,7 @@ def cmd_rotate_keys(args: argparse.Namespace) -> None:
                 is_local=is_local_node(n),
                 rotate_wg=rot_wg,
                 rotate_ssh=rot_ssh,
+                ca_principals=",".join(authorized_ca_principals_for_node(cfg, n)),
             )
             n["wg_pubkey"] = probe["wg_pubkey"]
             n["ssh_pubkey"] = probe["ssh_pubkey"]
@@ -1819,7 +1936,9 @@ def audit_remote_nodes(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     targets = [n for n in cfg["nodes"] if not n.get("client_only")]
 
     def check_node(n: dict[str, Any]) -> list[dict[str, Any]]:
-        is_ctrl = n.get("role") == "controller" or n["name"] == cfg.get("controller")
+        is_ctrl = is_controller_node(cfg, n)
+        want_cert_principals = sorted(cert_principals_for_node(cfg, n))
+        want_auth_principals = ",".join(authorized_ca_principals_for_node(cfg, n))
         remote_py = f"""
 import json, os, pathlib, re, subprocess
 home = pathlib.Path.home()
@@ -1830,13 +1949,32 @@ node_cert = home / ".fleet/keys/node_ed25519-cert.pub"
 node_key_ok = node_key.exists() and (os.stat(node_key).st_mode & 0o777) == 0o600
 cert_ok = False
 cert_least_priv = False
+cert_principals = []
 if node_cert.exists():
     p = subprocess.run(["ssh-keygen", "-L", "-f", str(node_cert)], text=True, capture_output=True)
     cert_ok = p.returncode == 0 and "Key ID:" in p.stdout
     bad_exts = ("permit-X11-forwarding", "permit-agent-forwarding", "permit-user-rc")
     cert_least_priv = cert_ok and not any(b in p.stdout for b in bad_exts)
+    in_p = False
+    for ln in p.stdout.splitlines():
+        if ln.strip().startswith("Principals:"):
+            in_p = True
+            continue
+        if in_p:
+            if not ln.startswith(" " * 12) and not ln.startswith("\\t\\t"):
+                break
+            tok = ln.strip()
+            if tok and tok != "(none)":
+                cert_principals.append(tok)
 auth_txt = (home / ".ssh/authorized_keys").read_text() if (home / ".ssh/authorized_keys").exists() else ""
-ca_from_ok = any(ln.startswith("cert-authority,from=") for ln in auth_txt.splitlines())
+ca_lines = [ln for ln in auth_txt.splitlines() if ln.startswith("cert-authority,")]
+ca_from_ok = any(ln.startswith("cert-authority,from=") for ln in ca_lines)
+auth_principals = ""
+for ln in ca_lines:
+    m = re.search(r'principals="([^"]+)"', ln)
+    if m:
+        auth_principals = m.group(1)
+        break
 legacy_key_present = any(" fleet-mesh@" in ln for ln in auth_txt.splitlines())
 wg_key_mode = None
 p_wk = subprocess.run(["sudo", "-n", "stat", "-c", "%a", f"/etc/wireguard/{iface}.key"], text=True, capture_output=True)
@@ -1858,7 +1996,9 @@ print(json.dumps({{
     "node_key_ok": node_key_ok,
     "cert_ok": cert_ok,
     "cert_least_priv": cert_least_priv,
+    "cert_principals": sorted(cert_principals),
     "ca_from_ok": ca_from_ok,
+    "auth_principals": auth_principals,
     "legacy_key_present": legacy_key_present,
     "wg_key_mode": wg_key_mode,
     "psk_active": psk_active,
@@ -1869,8 +2009,13 @@ print(json.dumps({{
         if proc.returncode != 0:
             return [{"check": f"remote:{n['name']}:reachable", "ok": False, "severity": "critical", "detail": (proc.stderr or proc.stdout).strip()[:160]}]
         st = json.loads(proc.stdout.strip().splitlines()[-1])
+        role_iso_ok = (
+            st.get("cert_principals") == want_cert_principals
+            and st.get("auth_principals") == want_auth_principals
+        )
         res = [
             {"check": f"remote:{n['name']}:node_key_cert", "ok": bool(st["node_key_ok"] and st["cert_ok"] and st["cert_least_priv"]), "severity": "high", "detail": f"node_key_0600={st['node_key_ok']} ca_cert_valid={st['cert_ok']} least_priv={st['cert_least_priv']}"},
+            {"check": f"remote:{n['name']}:role_principal_isolation", "ok": role_iso_ok, "severity": "critical", "detail": f"cert={st.get('cert_principals')} auth_accepts={st.get('auth_principals')!r} (expected cert={want_cert_principals}, accepts={want_auth_principals!r})"},
             {"check": f"remote:{n['name']}:ca_source_ip_lock", "ok": bool(st["ca_from_ok"] and not st["legacy_key_present"]), "severity": "high", "detail": f"from_lock={st['ca_from_ok']} legacy_shared_key={st['legacy_key_present']}"},
             {"check": f"remote:{n['name']}:wg_key_mode", "ok": st["wg_key_mode"] == "600", "severity": "high", "detail": f"/etc/wireguard/{iface}.key mode={st['wg_key_mode']}"},
             {"check": f"remote:{n['name']}:wg_kernel_psks", "ok": st["psk_total"] > 0 and st["psk_active"] == st["psk_total"], "severity": "medium", "detail": f"{st['psk_active']}/{st['psk_total']} kernel WG peers have active PQ-PSK"},
@@ -1924,6 +2069,7 @@ def cmd_topology(args: argparse.Namespace) -> None:
             })
         out = {
             "topology": topo,
+            "strict_worker_isolation": bool(cfg["mesh"].get("strict_worker_isolation", False)),
             "node_count": len(cfg["nodes"]),
             "total_peer_entries": sum(s["wg_peers"] for s in stats),
             "nodes": stats,
@@ -1931,16 +2077,24 @@ def cmd_topology(args: argparse.Namespace) -> None:
         if args.json:
             print(json.dumps(out, indent=2))
         else:
-            print(f"Topology: {topo} | {out['node_count']} nodes | {out['total_peer_entries']} total WireGuard peer entries")
+            iso_s = "strict (controller->workers only)" if out["strict_worker_isolation"] else "role-isolated (worker->controller blocked)"
+            print(f"Topology: {topo} | SSH isolation: {iso_s} | {out['node_count']} nodes | {out['total_peer_entries']} total WireGuard peer entries")
             for s in stats:
                 flags = ",".join(f for f, on in [("relay", s["relay"]), ("nat", s["nat"])] if on) or "-"
                 print(f"  {s['name']:<14} role={s['role']:<10} zone={s['zone']:<10} peers={s['wg_peers']:<4} flags={flags}")
     elif args.action == "set":
-        if args.mode not in VALID_TOPOLOGIES:
-            die(f"Topology must be one of: {', '.join(VALID_TOPOLOGIES)}")
-        cfg["mesh"]["topology"] = args.mode
+        if args.mode:
+            if args.mode not in VALID_TOPOLOGIES:
+                die(f"Topology must be one of: {', '.join(VALID_TOPOLOGIES)}")
+            cfg["mesh"]["topology"] = args.mode
+        if getattr(args, "strict_worker_isolation", False):
+            cfg["mesh"]["strict_worker_isolation"] = True
+        elif getattr(args, "allow_worker_mesh", False):
+            cfg["mesh"]["strict_worker_isolation"] = False
+        elif not args.mode:
+            die("Specify a topology mode (full|hub-spoke|hybrid) and/or --strict-worker-isolation / --allow-worker-mesh.")
         save_config(cfg)
-        print(f"[OK] topology set to '{args.mode}'")
+        print(f"[OK] topology={cfg['mesh']['topology']} strict_worker_isolation={cfg['mesh']['strict_worker_isolation']}")
         if not args.no_sync:
             cmd_sync(argparse.Namespace(nodes=None, via="auto", json=args.json))
 
@@ -2087,7 +2241,7 @@ def probe_node_status(cfg: dict[str, Any], node: dict[str, Any], timeout: int = 
         }
 
     remote_py = f"""
-import json, os, shutil, subprocess, time
+import json, os, pathlib, shutil, subprocess, time
 load1, load5, load15 = (float(x) for x in open('/proc/loadavg').read().split()[:3])
 cpus = os.cpu_count() or 1
 mem = {{}}
@@ -2106,6 +2260,22 @@ tmux_s = []
 try:
     out = subprocess.check_output(['tmux', 'ls', '-F', '#{{session_name}}'], text=True, stderr=subprocess.DEVNULL)
     tmux_s = [x.strip() for x in out.splitlines() if x.strip()]
+except Exception:
+    pass
+jobs_running = 0
+try:
+    jroot = pathlib.Path.home() / '.fleet' / 'jobs'
+    if jroot.exists():
+        for jd in jroot.iterdir():
+            mf = jd / 'meta.json'
+            if mf.exists() and not (jd / 'exit_code').exists():
+                pid = int(json.loads(mf.read_text()).get('pid', -1))
+                if pid > 0:
+                    try:
+                        os.kill(pid, 0)
+                        jobs_running += 1
+                    except OSError:
+                        pass
 except Exception:
     pass
 wg_peers = 0
@@ -2132,6 +2302,7 @@ print(json.dumps({{
     'disk_free_gb': round(du.free / (1024**3), 1),
     'docker_running': docker_n,
     'tmux_sessions': tmux_s,
+    'jobs_running': jobs_running,
     'wg_peers': wg_peers,
     'wg_active_peers': wg_active,
 }}))
@@ -2269,6 +2440,36 @@ def cmd_pick(args: argparse.Namespace) -> None:
             print(r["name"])
 
 
+def parse_env_stdin(raw: str) -> dict[str, str]:
+    """Parse KEY=VALUE / export KEY=VALUE lines from stdin for RAM-only env injection."""
+    env: dict[str, str] = {}
+    for raw_ln in raw.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.startswith("export "):
+            ln = ln[7:].strip()
+        if "=" not in ln:
+            raise ValueError(f"Malformed env line (expected KEY=VALUE): {ln[:40]!r}")
+        k, v = ln.split("=", 1)
+        k = validate_env_name(k)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        env[k] = v
+    return env
+
+
+ENV_STDIN_REMOTE_PY = (
+    "import json,os,subprocess,sys;"
+    "d=json.load(sys.stdin);"
+    "e=os.environ.copy();"
+    "e.update({str(k):str(v) for k,v in d['env'].items()});"
+    "r=subprocess.run(['bash','-lc',d['cmd']],env=e);"
+    "sys.exit(r.returncode)"
+)
+
+
 def stream_exec_nodes(
     cfg: dict[str, Any],
     nodes: list[dict[str, Any]],
@@ -2276,6 +2477,7 @@ def stream_exec_nodes(
     *,
     via: str = "auto",
     timeout: int = 120,
+    input_text: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run command across nodes in parallel while streaming prefixed lines live."""
     lock = threading.Lock()
@@ -2291,7 +2493,20 @@ def stream_exec_nodes(
             port = int(n.get("ssh_port", DEFAULT_SSH_PORT))
             key, cert = (candidate_keys(n) or [(None, None)])[0]
             argv = ssh_base_cmd(host, user, port, key, cert, timeout=min(10, timeout), multiplex=(via != "public")) + [cmd_str]
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        if input_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(input_text)
+                proc.stdin.close()
+            except OSError:
+                pass
         out_buf: list[str] = []
         err_buf: list[str] = []
 
@@ -2344,8 +2559,18 @@ def cmd_exec(args: argparse.Namespace) -> None:
         die("Missing command to execute.")
     cmd_str = " ".join(cmd_parts) if len(cmd_parts) == 1 else " ".join(shlex.quote(c) for c in cmd_parts)
 
+    exec_cmd = cmd_str
+    stdin_payload: str | None = None
+    if getattr(args, "env_stdin", False):
+        try:
+            env_map = parse_env_stdin(sys.stdin.read())
+        except ValueError as exc:
+            die(str(exc))
+        stdin_payload = json.dumps({"env": env_map, "cmd": cmd_str})
+        exec_cmd = "python3 -c " + shlex.quote(ENV_STDIN_REMOTE_PY)
+
     if args.stream and not args.json:
-        results = stream_exec_nodes(cfg, nodes, cmd_str, via=args.via, timeout=args.timeout)
+        results = stream_exec_nodes(cfg, nodes, exec_cmd, via=args.via, timeout=args.timeout, input_text=stdin_payload)
         rc = max((r["returncode"] for r in results), default=0)
         if rc != 0:
             sys.exit(rc if rc < 256 else 1)
@@ -2353,7 +2578,7 @@ def cmd_exec(args: argparse.Namespace) -> None:
 
     def run_one(n: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
-        p = ssh_run(cfg, n, cmd_str, via=args.via, timeout=args.timeout)
+        p = ssh_run(cfg, n, exec_cmd, via=args.via, timeout=args.timeout, input_text=stdin_payload)
         return {
             "node": n["name"],
             "mesh_ip": n["mesh_ip"],
@@ -2397,45 +2622,28 @@ def cmd_exec(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Detached Async Job Runner (fleet job start|list|status|logs|kill)
+# Detached Async Job Runner (fleet job start|list|status|logs|wait|map|kill)
 # ---------------------------------------------------------------------------
 
 
-def cmd_job(args: argparse.Namespace) -> None:
-    cfg = load_config()
-    action = args.job_cmd
-
-    if action == "start":
-        cmd_parts = list(args.cmd)
-        if cmd_parts and cmd_parts[0] == "--":
-            cmd_parts = cmd_parts[1:]
-        if not cmd_parts:
-            die("Missing command to run (pass after --).")
-        cmd_str = " ".join(cmd_parts) if len(cmd_parts) == 1 else " ".join(shlex.quote(c) for c in cmd_parts)
-
-        if args.target.lower() == "auto":
-            top, _ = pick_best_nodes(cfg, tag=args.tag, role=args.role or "worker", zone=args.zone, count=1)
-            node = find_node(cfg, top[0]["name"])
-            assert node is not None
-        else:
-            node = find_node(cfg, args.target)
-            if not node:
-                die(f"Unknown node '{args.target}'.")
-
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        try:
-            job_id = validate_job_id(args.name or f"job-{ts}-{secrets.token_hex(3)}")
-        except ValueError as exc:
-            die(str(exc))
-
-        payload = {
-            "job_id": job_id,
-            "command": cmd_str,
-            "cwd": args.cwd or "",
-            "started_at": datetime.now(timezone.utc).isoformat(),
-            "node": node["name"],
-        }
-        remote_py = r"""
+def start_remote_job(
+    cfg: dict[str, Any],
+    node: dict[str, Any],
+    cmd_str: str,
+    *,
+    job_id: str | None = None,
+    cwd: str = "",
+) -> dict[str, Any]:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    safe_id = validate_job_id(job_id or f"job-{ts}-{secrets.token_hex(3)}")
+    payload = {
+        "job_id": safe_id,
+        "command": cmd_str,
+        "cwd": cwd or "",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "node": node["name"],
+    }
+    remote_py = r"""
 import json, os, pathlib, shlex, subprocess, sys
 
 d = json.load(sys.stdin)
@@ -2485,14 +2693,180 @@ meta = {
 meta_f.write_text(json.dumps(meta, indent=2) + "\n")
 print(json.dumps(meta))
 """
-        proc = ssh_run(cfg, node, "python3 -c " + shlex.quote(remote_py), timeout=30, input_text=json.dumps(payload))
-        if proc.returncode != 0:
-            die(f"Failed to start job on {node['name']}: {proc.stderr or proc.stdout}")
-        meta = json.loads(proc.stdout.strip().splitlines()[-1])
+    proc = ssh_run(cfg, node, "python3 -c " + shlex.quote(remote_py), timeout=30, input_text=json.dumps(payload))
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to start job on {node['name']}: {(proc.stderr or proc.stdout).strip()}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def fetch_job_status(cfg: dict[str, Any], node: dict[str, Any], safe_job_id: str) -> dict[str, Any]:
+    remote_py = f"""
+import json, os, pathlib
+root = (pathlib.Path.home() / ".fleet" / "jobs").resolve()
+d = (root / {safe_job_id!r}).resolve()
+if d.parent != root:
+    raise SystemExit("Invalid job_id")
+mf = d / "meta.json"
+if not mf.exists():
+    raise SystemExit("Job not found")
+m = json.loads(mf.read_text())
+rc_f = d / "exit_code"
+pid = int(m.get("pid", -1))
+alive = False
+if pid > 0:
+    try:
+        os.kill(pid, 0)
+        alive = True
+    except OSError:
+        alive = False
+if rc_f.exists():
+    rc = int(rc_f.read_text().strip())
+    status = "done" if rc == 0 else ("killed" if (d / "killed").exists() else "failed")
+elif alive:
+    rc = None
+    status = "running"
+else:
+    rc = None
+    status = "killed" if (d / "killed").exists() else "exited"
+log_f = d / "output.log"
+tail = log_f.read_text(errors="replace").splitlines()[-10:] if log_f.exists() else []
+m.update({{"status": status, "exit_code": rc, "log_bytes": log_f.stat().st_size if log_f.exists() else 0, "tail": tail}})
+print(json.dumps(m))
+"""
+    proc = ssh_run(cfg, node, "python3 -c " + shlex.quote(remote_py), timeout=15)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"Job '{safe_job_id}' not found on {node['name']}.")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def wait_for_job(
+    cfg: dict[str, Any],
+    node: dict[str, Any],
+    safe_job_id: str,
+    *,
+    poll: float = 2.0,
+    timeout: float = 3600.0,
+) -> dict[str, Any]:
+    poll_s = max(0.2, float(poll))
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    t0 = time.monotonic()
+    while True:
+        info = fetch_job_status(cfg, node, safe_job_id)
+        if info.get("status") != "running":
+            info["waited_s"] = round(time.monotonic() - t0, 2)
+            return info
+        if time.monotonic() >= deadline:
+            info["timed_out"] = True
+            info["waited_s"] = round(time.monotonic() - t0, 2)
+            return info
+        time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
+
+
+def cmd_job(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    action = args.job_cmd
+
+    if action == "start":
+        cmd_parts = list(args.cmd)
+        if cmd_parts and cmd_parts[0] == "--":
+            cmd_parts = cmd_parts[1:]
+        if not cmd_parts:
+            die("Missing command to run (pass after --).")
+        cmd_str = " ".join(cmd_parts) if len(cmd_parts) == 1 else " ".join(shlex.quote(c) for c in cmd_parts)
+
+        if args.target.lower() == "auto":
+            top, _ = pick_best_nodes(cfg, tag=args.tag, role=args.role or "worker", zone=args.zone, count=1)
+            node = find_node(cfg, top[0]["name"])
+            assert node is not None
+        else:
+            node = find_node(cfg, args.target)
+            if not node:
+                die(f"Unknown node '{args.target}'.")
+
+        try:
+            meta = start_remote_job(cfg, node, cmd_str, job_id=args.name, cwd=args.cwd or "")
+        except (ValueError, RuntimeError) as exc:
+            die(str(exc))
         if args.json:
             print(json.dumps(meta, indent=2))
         else:
             print(f"[OK] started {meta['job_id']} on {meta['node']} (pid={meta['pid']}, log={meta['log_path']})")
+        return
+
+    if action == "map":
+        cmds = [c for c in list(args.cmd) if c and c != "--"]
+        if not cmds:
+            die("Missing commands to map (pass after --, e.g. fleet job map -- 'cmd1' 'cmd2').")
+        if args.targets:
+            cand_nodes = [n for n in resolve_targets(cfg, args.targets, tag=args.tag, role=args.role, zone=args.zone) if not n.get("client_only")]
+            if not cand_nodes:
+                die("No matching target nodes for 'fleet job map'.")
+        else:
+            eff_role = "worker" if args.role is None else (args.role or None)
+            all_cands = [n for n in resolve_targets(cfg, "all", tag=args.tag, role=eff_role, zone=args.zone) if not n.get("client_only")]
+            if not all_cands:
+                die("No candidate nodes match filter.")
+            top, _ = pick_best_nodes(
+                cfg,
+                tag=args.tag,
+                role=eff_role,
+                zone=args.zone,
+                min_ram_gb=args.min_ram_gb,
+                min_disk_gb=args.min_disk_gb,
+                count=len(all_cands),
+            )
+            cand_nodes = [find_node(cfg, r["name"]) for r in top]
+            cand_nodes = [n for n in cand_nodes if n is not None]
+
+        prefix = validate_identifier(args.prefix, "job prefix", max_len=40) if args.prefix else f"map-{secrets.token_hex(3)}"
+        assignments = [
+            (idx, cand_nodes[idx % len(cand_nodes)], c, f"{prefix}-{idx + 1}")
+            for idx, c in enumerate(cmds)
+        ]
+
+        def launch_one(item: tuple[int, dict[str, Any], str, str]) -> dict[str, Any]:
+            idx, node, c_str, jid = item
+            meta = start_remote_job(cfg, node, c_str, job_id=jid, cwd=args.cwd or "")
+            meta["index"] = idx
+            return meta
+
+        launched: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=min(16, len(assignments))) as ex:
+            futs = [ex.submit(launch_one, a) for a in assignments]
+            for f in as_completed(futs):
+                launched.append(f.result())
+        launched.sort(key=lambda m: m["index"])
+
+        if args.wait:
+            def wait_one(meta: dict[str, Any]) -> dict[str, Any]:
+                n = find_node(cfg, meta["node"])
+                assert n is not None
+                res = wait_for_job(cfg, n, meta["job_id"], poll=args.poll, timeout=args.timeout)
+                res["index"] = meta["index"]
+                return res
+
+            final: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=min(16, len(launched))) as ex:
+                futs = [ex.submit(wait_one, m) for m in launched]
+                for f in as_completed(futs):
+                    final.append(f.result())
+            final.sort(key=lambda m: m["index"])
+            all_ok = all(r.get("status") == "done" and r.get("exit_code") == 0 and not r.get("timed_out") for r in final)
+            if args.json:
+                print(json.dumps({"jobs": final, "all_ok": all_ok}, indent=2))
+            else:
+                for r in final:
+                    st = "TIMEOUT" if r.get("timed_out") else r.get("status", "?")
+                    print(f"[{st.upper():<7}] {r['job_id']:<20} {r['node']:<12} rc={r.get('exit_code')} ({r.get('waited_s')}s) {r['command'][:45]}")
+            if not all_ok:
+                sys.exit(1)
+            return
+
+        if args.json:
+            print(json.dumps({"jobs": launched}, indent=2))
+        else:
+            for m in launched:
+                print(f"[OK] {m['job_id']:<20} -> {m['node']:<12} (pid={m['pid']}) {m['command'][:50]}")
         return
 
     if action == "list":
@@ -2575,49 +2949,37 @@ print(json.dumps(jobs))
         die(str(exc))
 
     if action == "status":
-        remote_py = f"""
-import json, os, pathlib
-root = (pathlib.Path.home() / ".fleet" / "jobs").resolve()
-d = (root / {safe_job_id!r}).resolve()
-if d.parent != root:
-    raise SystemExit("Invalid job_id")
-mf = d / "meta.json"
-if not mf.exists():
-    raise SystemExit("Job not found")
-m = json.loads(mf.read_text())
-rc_f = d / "exit_code"
-pid = int(m.get("pid", -1))
-alive = False
-if pid > 0:
-    try:
-        os.kill(pid, 0)
-        alive = True
-    except OSError:
-        alive = False
-if rc_f.exists():
-    rc = int(rc_f.read_text().strip())
-    status = "done" if rc == 0 else ("killed" if (d / "killed").exists() else "failed")
-elif alive:
-    rc = None
-    status = "running"
-else:
-    rc = None
-    status = "killed" if (d / "killed").exists() else "exited"
-log_f = d / "output.log"
-tail = log_f.read_text(errors="replace").splitlines()[-10:] if log_f.exists() else []
-m.update({{"status": status, "exit_code": rc, "log_bytes": log_f.stat().st_size if log_f.exists() else 0, "tail": tail}})
-print(json.dumps(m))
-"""
-        proc = ssh_run(cfg, node, "python3 -c " + shlex.quote(remote_py), timeout=15)
-        if proc.returncode != 0:
-            die(proc.stderr.strip() or f"Job '{args.job_id}' not found on {node['name']}.")
-        info = json.loads(proc.stdout.strip().splitlines()[-1])
+        try:
+            info = fetch_job_status(cfg, node, safe_job_id)
+        except RuntimeError as exc:
+            die(str(exc))
         if args.json:
             print(json.dumps(info, indent=2))
         else:
             print(f"{info['job_id']} on {info['node']}: status={info['status']} pid={info['pid']} exit_code={info['exit_code']} ({info['log_bytes']} B)")
             for ln in info.get("tail", []):
                 print("  " + ln)
+        return
+
+    if action == "wait":
+        try:
+            info = wait_for_job(cfg, node, safe_job_id, poll=args.poll, timeout=args.timeout)
+        except RuntimeError as exc:
+            die(str(exc))
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            st = "timeout" if info.get("timed_out") else info["status"]
+            print(f"{info['job_id']} on {info['node']}: status={st} exit_code={info.get('exit_code')} waited={info.get('waited_s')}s ({info.get('log_bytes', 0)} B)")
+            for ln in info.get("tail", []):
+                print("  " + ln)
+        if info.get("timed_out"):
+            sys.exit(124)
+        rc = info.get("exit_code")
+        if rc is None:
+            sys.exit(0 if info.get("status") == "done" else 1)
+        if rc != 0:
+            sys.exit(rc if 0 < rc < 256 else 1)
         return
 
     if action == "logs":
@@ -2802,7 +3164,28 @@ def cmd_add(args: argparse.Namespace) -> None:
     existing = find_node(cfg, args.name) or find_node(cfg, host)
     local_check = host in local_ips() or host in ("localhost", "127.0.0.1") or args.local
     iface = cfg["mesh"]["interface"]
-    probe = probe_and_bootstrap_node(user, host, port, args.key, ca_pub, iface=iface, is_local=local_check)
+    target_role = args.role or (existing.get("role", "worker") if existing else "worker")
+    want_principals = (
+        ROLE_PRINCIPAL_CONTROLLER
+        if target_role == "controller" or cfg["mesh"].get("strict_worker_isolation", False)
+        else f"{ROLE_PRINCIPAL_CONTROLLER},{ROLE_PRINCIPAL_WORKER}"
+    )
+    probe = probe_and_bootstrap_node(
+        user,
+        host,
+        port,
+        args.key,
+        ca_pub,
+        iface=iface,
+        is_local=local_check,
+        ca_principals=want_principals,
+    )
+    pinned_host_key = ""
+    if getattr(args, "ssh_host_key", None):
+        try:
+            pinned_host_key = validate_ssh_pubkey(args.ssh_host_key, "ssh_host_key")
+        except ValueError as exc:
+            die(str(exc))
 
     aliases = [a.strip() for a in (args.alias or "").split(",") if a.strip()]
     if probe["hostname"] and probe["hostname"] != args.name and probe["hostname"] not in aliases:
@@ -2819,6 +3202,8 @@ def cmd_add(args: argparse.Namespace) -> None:
         existing["wg_port"] = args.wg_port
         existing["wg_pubkey"] = probe["wg_pubkey"]
         existing["ssh_pubkey"] = probe["ssh_pubkey"]
+        if pinned_host_key:
+            existing["ssh_host_key"] = pinned_host_key
         existing["role"] = args.role or existing.get("role", "worker")
         existing["relay"] = relay_flag
         existing["nat"] = bool(args.nat)
@@ -2852,6 +3237,8 @@ def cmd_add(args: argparse.Namespace) -> None:
             "bootstrap_key": probe["bootstrap_key"],
             "specs": probe["specs"],
         }
+        if pinned_host_key:
+            node["ssh_host_key"] = pinned_host_key
         cfg["nodes"].append(node)
         if args.role == "controller" and not cfg.get("controller"):
             cfg["controller"] = args.name
@@ -2933,6 +3320,7 @@ def cmd_bench(args: argparse.Namespace) -> None:
 def cmd_doctor(args: argparse.Namespace) -> None:
     cfg = load_config()
     nodes = [n for n in cfg["nodes"] if not n.get("client_only")]
+    node_map = {n["name"]: n for n in nodes}
     peers_json = json.dumps([
         {
             "name": n["name"],
@@ -2961,7 +3349,12 @@ for p in peers:
         if m:
             rtt = round(float(m.group(1)), 2)
     sp = subprocess.run(
-        ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new', p['name'], 'echo OK'],
+        [
+            'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+            p['name'], 'echo OK',
+        ],
         text=True, capture_output=True, timeout=10,
     )
     out[p['name']] = {{
@@ -2985,18 +3378,28 @@ print(json.dumps({{'src': src_name, 'wg_up': wg_up, 'peers': out}}))
     total_links = 0
     ok_links = 0
     for row in matrix:
-        for _, st in row.get("peers", {}).items():
+        src_n = node_map.get(row["src"])
+        for dst_name, st in row.get("peers", {}).items():
             if st.get("self"):
                 continue
+            dst_n = node_map.get(dst_name)
             total_links += 1
-            if st.get("ping_ok") and st.get("ssh_ok"):
+            exp_ssh = ssh_link_expected(cfg, src_n, dst_n) if (src_n and dst_n) else True
+            st["ssh_expected"] = exp_ssh
+            if exp_ssh:
+                link_ok = bool(st.get("ping_ok") and st.get("ssh_ok"))
+            else:
+                # Role-isolated link: WireGuard ICMP must succeed while SSH MUST be cryptographically rejected!
+                link_ok = bool(st.get("ping_ok") and not st.get("ssh_ok"))
+            st["ok"] = link_ok
+            if link_ok:
                 ok_links += 1
 
     if args.json:
         print(json.dumps({"ok_links": ok_links, "total_links": total_links, "all_ok": ok_links == total_links, "matrix": matrix}, indent=2))
     else:
         names = [n["name"] for n in nodes]
-        print(f"Full N×N Mesh Doctor ({iface}): {ok_links}/{total_links} directed peer links PASS (WireGuard ICMP + CA-cert SSH)")
+        print(f"Full N×N Mesh Doctor ({iface}): {ok_links}/{total_links} directed peer links PASS (WireGuard ICMP + role-isolated CA-SSH)")
         corner = "FROM \\ TO"
         header = f"{corner:<12} " + " ".join(f"{nm:<10}" for nm in names)
         print(header)
@@ -3005,18 +3408,589 @@ print(json.dumps({{'src': src_name, 'wg_up': wg_up, 'peers': out}}))
             cells = []
             for nm in names:
                 st = row.get("peers", {}).get(nm)
+                dst_n = node_map.get(nm)
                 if not st:
                     cells.append(f"{'ERR':<10}")
                 elif st.get("self"):
                     cells.append(f"{'self':<10}")
-                elif st.get("ping_ok") and st.get("ssh_ok"):
-                    rtt = f"{st['rtt_ms']}ms" if st.get("rtt_ms") is not None else "ok"
-                    cells.append(f"{rtt:<10}")
+                elif st.get("ssh_expected", True):
+                    if st.get("ok"):
+                        rtt = f"{st['rtt_ms']}ms" if st.get("rtt_ms") is not None else "ok"
+                        cells.append(f"{rtt:<10}")
+                    else:
+                        cells.append(f"{'FAIL':<10}")
                 else:
-                    cells.append(f"{'FAIL':<10}")
+                    if st.get("ok"):
+                        lbl = "ctrl-lock" if (dst_n and is_controller_node(cfg, dst_n)) else "isolated"
+                        cells.append(f"{lbl:<10}")
+                    elif st.get("ssh_ok"):
+                        cells.append(f"{'BREACH!':<10}")
+                    else:
+                        cells.append(f"{'NO-PING':<10}")
             print(f"{row['src']:<12} " + " ".join(cells))
     if ok_links != total_links:
         sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Pluggable Inventory Providers (fleet providers | fleet import <provider>)
+# ---------------------------------------------------------------------------
+
+
+def discover_providers() -> list[dict[str, Any]]:
+    """List built-in inventory providers plus executable plugins in ~/.fleet/providers/."""
+    builtin = [
+        {"name": "json:<file>", "kind": "builtin", "path": "", "description": "Import servers from a JSON list or {servers:[...]} file"},
+        {"name": "csv:<file>", "kind": "builtin", "path": "", "description": "Import servers from a CSV file (name,host,user,port,zone,tags,alias,role,ssh_host_key)"},
+        {"name": "ssh-config", "kind": "builtin", "path": str(HOME / ".ssh" / "config"), "description": "Import concrete Host blocks from ~/.ssh/config (or ssh-config:<path>)"},
+        {"name": "cmd:<command>", "kind": "builtin", "path": "", "description": "Run any shell command outputting provider JSON to stdout"},
+    ]
+    plugins: list[dict[str, Any]] = []
+    if PROVIDERS_DIR.is_dir():
+        for entry in sorted(PROVIDERS_DIR.iterdir()):
+            if entry.name.startswith(".") or not entry.is_file():
+                continue
+            if os.access(entry, os.X_OK):
+                plugins.append({
+                    "name": entry.name,
+                    "kind": "plugin",
+                    "path": str(entry),
+                    "description": f"Executable provider plugin ({entry})",
+                })
+    return builtin + plugins
+
+
+def _parse_provider_json_text(raw: str) -> list[dict[str, Any]]:
+    """Parse provider JSON array or {servers:[...]} even if CLI emitted preamble lines."""
+    txt = raw.strip()
+    if not txt:
+        return []
+    data: Any = None
+    try:
+        data = json.loads(txt)
+    except json.JSONDecodeError:
+        lines = txt.splitlines()
+        for idx, ln in enumerate(lines):
+            s = ln.lstrip()
+            if s.startswith("{") or s.startswith("["):
+                try:
+                    data = json.loads("\n".join(lines[idx:]))
+                    break
+                except json.JSONDecodeError:
+                    continue
+    if data is None:
+        raise ValueError("Provider output is not valid JSON.")
+    if isinstance(data, dict):
+        servers = data.get("servers")
+        if not isinstance(servers, list):
+            raise ValueError("Provider JSON object must contain a 'servers' list.")
+        return servers
+    if isinstance(data, list):
+        return data
+    raise ValueError("Provider JSON must be a list or an object with a 'servers' list.")
+
+
+def _parse_ssh_config_inventory(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        raise ValueError(f"SSH config file not found: {path}")
+    entries: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for raw_ln in path.read_text().splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = ln.split(None, 1)
+        if len(parts) < 2:
+            continue
+        k, v = parts[0].lower(), parts[1].strip()
+        if k == "host":
+            if cur and cur.get("host"):
+                entries.append(cur)
+            toks = [t for t in v.split() if "*" not in t and "?" not in t and not t.startswith("!")]
+            if not toks or toks[0].endswith("-pub"):
+                cur = None
+            else:
+                cur = {"name": toks[0], "aliases": toks[1:], "port": DEFAULT_SSH_PORT, "user": DEFAULT_SSH_USER}
+        elif cur is not None:
+            if k == "hostname":
+                cur["host"] = v
+            elif k == "user":
+                cur["user"] = v
+            elif k == "port":
+                try:
+                    cur["port"] = int(v)
+                except ValueError:
+                    pass
+    if cur and cur.get("host"):
+        entries.append(cur)
+    return entries
+
+
+def _sanitize_provider_identifier(raw: str, fallback: str = "node") -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", str(raw).strip()).strip(".-_")
+    while ".." in s:
+        s = s.replace("..", "-")
+    if not s or not re.match(r"^[A-Za-z0-9]", s):
+        s = fallback
+    return validate_identifier(s[:63], "provider node name")
+
+
+def normalize_provider_server(item: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate and normalize a single provider server record. Returns (record, skip_reason)."""
+    if not isinstance(item, dict):
+        return None, "non-object entry"
+    status = str(item.get("status") or "").strip().lower()
+    if status and status not in ("running", "active", "ready", "up", "online"):
+        return None, f"status={status}"
+
+    raw_host = str(item.get("host") or item.get("public_ip") or item.get("ip") or item.get("ssh_host") or "").strip()
+    nat = bool(item.get("nat", False))
+    if not raw_host and not nat:
+        return None, "missing host/IP"
+    host_ip = ""
+    if raw_host:
+        try:
+            host_ip = validate_ip_addr(raw_host, "provider host")
+        except ValueError:
+            try:
+                host_ip = validate_ip_addr(socket.gethostbyname(raw_host), "resolved host")
+            except OSError as exc:
+                raise ValueError(f"Cannot resolve provider host {raw_host!r}: {exc}") from exc
+
+    raw_name = str(item.get("name") or item.get("hostname") or item.get("alias") or host_ip).strip()
+    name = _sanitize_provider_identifier(raw_name, fallback="node")
+    user = validate_ssh_user(str(item.get("user") or item.get("ssh_user") or DEFAULT_SSH_USER))
+    port = validate_port(item.get("port") or item.get("ssh_port") or DEFAULT_SSH_PORT, "provider ssh_port")
+    zone_raw = str(item.get("zone") or item.get("region") or item.get("location") or "default").strip()
+    zone = _sanitize_provider_identifier(zone_raw or "default", fallback="default")
+    role = str(item.get("role") or "worker").strip().lower()
+    if role not in ("controller", "relay", "worker"):
+        role = "worker"
+
+    raw_tags = item.get("tags") or []
+    if isinstance(raw_tags, str):
+        raw_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+    tags = sorted({_sanitize_provider_identifier(str(t), fallback="tag") for t in raw_tags if str(t).strip()})
+
+    raw_aliases = item.get("aliases") or []
+    if isinstance(raw_aliases, str):
+        raw_aliases = [a.strip() for a in raw_aliases.split(",") if a.strip()]
+    if item.get("alias"):
+        raw_aliases = list(raw_aliases) + [str(item["alias"])]
+    aliases = sorted({_sanitize_provider_identifier(str(a), fallback="alias") for a in raw_aliases if str(a).strip() and str(a).strip() != name})
+
+    ssh_host_key = ""
+    raw_hk = str(item.get("ssh_host_key") or item.get("ssh_host_public_key") or "").strip()
+    if raw_hk:
+        ssh_host_key = validate_ssh_pubkey(raw_hk, "provider ssh_host_key")
+
+    return {
+        "name": name,
+        "host": host_ip,
+        "user": user,
+        "port": port,
+        "zone": zone,
+        "role": role,
+        "tags": tags,
+        "aliases": aliases,
+        "ssh_host_key": ssh_host_key,
+        "nat": nat,
+        "relay": bool(item.get("relay", False)),
+    }, None
+
+
+def load_provider_inventory(provider_spec: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Load and validate server records from a built-in provider or ~/.fleet/providers/<name> plugin."""
+    spec = provider_spec.strip()
+    if not spec:
+        raise ValueError("Provider specification cannot be empty.")
+
+    raw_items: list[dict[str, Any]]
+    if spec.startswith("json:"):
+        p = Path(spec[5:]).expanduser()
+        if not p.is_file():
+            raise ValueError(f"JSON inventory file not found: {p}")
+        raw_items = _parse_provider_json_text(p.read_text())
+    elif spec.startswith("csv:"):
+        p = Path(spec[4:]).expanduser()
+        if not p.is_file():
+            raise ValueError(f"CSV inventory file not found: {p}")
+        with p.open("r", encoding="utf-8", newline="") as fh:
+            raw_items = [dict(row) for row in csv.DictReader(fh)]
+    elif spec == "ssh-config" or spec.startswith("ssh-config:"):
+        p = Path(spec.split(":", 1)[1]).expanduser() if ":" in spec else (HOME / ".ssh" / "config")
+        raw_items = _parse_ssh_config_inventory(p)
+    elif spec.startswith("cmd:"):
+        cmd = spec[4:].strip()
+        if not cmd:
+            raise ValueError("Empty command in 'cmd:' provider.")
+        proc = run_local(["bash", "-lc", cmd], timeout=60)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Provider command failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
+        raw_items = _parse_provider_json_text(proc.stdout)
+    else:
+        plugin_name = validate_identifier(spec, "provider plugin name")
+        plugin_path = (PROVIDERS_DIR / plugin_name).resolve()
+        if plugin_path.parent != PROVIDERS_DIR.resolve() or not plugin_path.is_file():
+            raise ValueError(f"Provider plugin '{plugin_name}' not found in {PROVIDERS_DIR}. Run 'fleet providers' to list available providers.")
+        if not os.access(plugin_path, os.X_OK):
+            raise ValueError(f"Provider plugin {plugin_path} is not executable (run chmod +x).")
+        proc = run_local([str(plugin_path)], timeout=60)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Provider '{plugin_name}' failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
+        raw_items = _parse_provider_json_text(proc.stdout)
+
+    servers: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for item in raw_items:
+        norm, skip_reason = normalize_provider_server(item)
+        if norm is None:
+            skipped.append({"name": str(item.get("name", "?")) if isinstance(item, dict) else "?", "reason": skip_reason or "skipped"})
+        else:
+            servers.append(norm)
+    return servers, skipped
+
+
+def cmd_providers(args: argparse.Namespace) -> None:
+    items = discover_providers()
+    if args.json:
+        print(json.dumps({"providers_dir": str(PROVIDERS_DIR), "providers": items}, indent=2))
+        return
+    print(f"Fleet Inventory Providers (plugin dir: {PROVIDERS_DIR}):")
+    print(f"{'NAME':<18} {'KIND':<9} {'DESCRIPTION'}")
+    print("-" * 92)
+    for it in items:
+        print(f"{it['name']:<18} {it['kind']:<9} {it['description']}")
+
+
+def _allocate_prefixed_name(used_names: set[str], prefix: str) -> str:
+    idx = 1
+    while f"{prefix}{idx}".lower() in used_names:
+        idx += 1
+    cand = f"{prefix}{idx}"
+    used_names.add(cand.lower())
+    return cand
+
+
+def cmd_import(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    try:
+        servers, skipped = load_provider_inventory(args.provider)
+    except (ValueError, RuntimeError) as exc:
+        die(str(exc))
+
+    used_names = {n["name"].lower() for n in cfg["nodes"]}
+    matched_existing: set[str] = set()
+    to_add: list[dict[str, Any]] = []
+    to_update: list[dict[str, Any]] = []
+    unchanged: list[str] = []
+
+    for srv in servers:
+        ex = (find_node(cfg, srv["host"]) if srv["host"] else None) or find_node(cfg, srv["name"])
+        if ex is None:
+            for al in srv["aliases"]:
+                ex = find_node(cfg, al)
+                if ex is not None:
+                    break
+        if ex is not None:
+            matched_existing.add(ex["name"])
+            changes: dict[str, Any] = {}
+            if srv["zone"] and srv["zone"] != "default" and ex.get("zone", "default") != srv["zone"]:
+                changes["zone"] = srv["zone"]
+            if srv["ssh_host_key"] and ex.get("ssh_host_key") != srv["ssh_host_key"]:
+                changes["ssh_host_key"] = srv["ssh_host_key"]
+            if srv["port"] and int(ex.get("ssh_port", DEFAULT_SSH_PORT)) != srv["port"]:
+                changes["ssh_port"] = srv["port"]
+            if srv["user"] and ex.get("ssh_user", DEFAULT_SSH_USER) != srv["user"]:
+                changes["ssh_user"] = srv["user"]
+            wanted_aliases = set(ex.get("aliases", []))
+            for cand_al in [srv["name"], *srv["aliases"]]:
+                if cand_al and cand_al != ex["name"] and cand_al != ex.get("hostname"):
+                    wanted_aliases.add(cand_al)
+            if sorted(wanted_aliases) != sorted(set(ex.get("aliases", []))):
+                changes["aliases"] = sorted(wanted_aliases)
+            wanted_tags = sorted(set(ex.get("tags", [])) | set(srv["tags"]))
+            if wanted_tags != sorted(set(ex.get("tags", []))):
+                changes["tags"] = wanted_tags
+            if changes:
+                to_update.append({"node": ex["name"], "host": srv["host"], "changes": changes})
+            else:
+                unchanged.append(ex["name"])
+        else:
+            if args.prefix:
+                new_name = _allocate_prefixed_name(used_names, validate_identifier(args.prefix, "prefix", max_len=24))
+                al_set = sorted(set(srv["aliases"]) | {srv["name"]})
+            else:
+                base = srv["name"]
+                new_name = base if base.lower() not in used_names else _allocate_prefixed_name(used_names, base + "-")
+                used_names.add(new_name.lower())
+                al_set = srv["aliases"]
+            to_add.append({**srv, "assigned_name": new_name, "assigned_aliases": al_set})
+
+    to_prune: list[str] = []
+    if args.prune:
+        for n in cfg["nodes"]:
+            if n["name"] in matched_existing:
+                continue
+            if is_controller_node(cfg, n) or n.get("client_only"):
+                continue
+            to_prune.append(n["name"])
+
+    summary: dict[str, Any] = {
+        "provider": args.provider,
+        "dry_run": bool(args.dry_run),
+        "discovered": len(servers),
+        "add": [{"name": a["assigned_name"], "host": a["host"], "port": a["port"], "zone": a["zone"]} for a in to_add],
+        "update": [{"node": u["node"], "fields": sorted(u["changes"].keys())} for u in to_update],
+        "unchanged": unchanged,
+        "prune": to_prune,
+        "skipped": skipped,
+    }
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(f"[DRY-RUN] provider={args.provider} | discovered={len(servers)} add={len(to_add)} update={len(to_update)} unchanged={len(unchanged)} prune={len(to_prune)} skipped={len(skipped)}")
+            for a in to_add:
+                print(f"  + ADD    {a['assigned_name']:<16} {a['user']}@{a['host']}:{a['port']} zone={a['zone']}")
+            for u in to_update:
+                print(f"  ~ UPDATE {u['node']:<16} fields={','.join(sorted(u['changes'].keys()))}")
+            for p_name in to_prune:
+                print(f"  - PRUNE  {p_name}")
+            for sk in skipped:
+                print(f"  . SKIP   {sk['name']:<16} ({sk['reason']})")
+        return
+
+    changed = False
+    # 1. Apply metadata updates to matched nodes
+    for u in to_update:
+        n = find_node(cfg, u["node"])
+        if n is not None:
+            n.update(u["changes"])
+            changed = True
+    if changed:
+        save_config(cfg)
+
+    # 2. Onboard newly discovered servers (without syncing after each one)
+    for a in to_add:
+        add_ns = argparse.Namespace(
+            name=a["assigned_name"],
+            target=f"{a['user']}@{a['host']}:{a['port']}",
+            port=None,
+            alias=",".join(a["assigned_aliases"]),
+            tags=",".join(a["tags"] or ["worker"]),
+            role=a["role"],
+            relay=a["relay"],
+            nat=a["nat"],
+            zone=a["zone"],
+            key=args.key,
+            wg_port=cfg["mesh"].get("wg_port", DEFAULT_WG_PORT),
+            mesh_ip=None,
+            local=False,
+            no_sync=True,
+            json=False,
+            ssh_host_key=a["ssh_host_key"],
+        )
+        cmd_add(add_ns)
+        changed = True
+
+    # 3. Prune removed nodes if requested
+    if to_prune:
+        cfg = load_config()
+        prune_set = set(to_prune)
+        cfg["nodes"] = [n for n in cfg["nodes"] if n["name"] not in prune_set]
+        if args.rotate_ca:
+            _, ca_pub = ensure_ca_key(rotate=True)
+            cfg["mesh"]["ca_pubkey"] = ca_pub
+        save_config(cfg)
+        ensure_all_pair_psks(cfg)
+        changed = True
+
+    summary["synced"] = False
+    if changed and not args.no_sync:
+        cmd_sync(argparse.Namespace(nodes=None, via="auto", json=False))
+        summary["synced"] = True
+
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"[OK] import '{args.provider}' complete: added={len(to_add)} updated={len(to_update)} unchanged={len(unchanged)} pruned={len(to_prune)} synced={summary['synced']}")
+
+
+# ---------------------------------------------------------------------------
+# Live Stdlib Terminal Dashboard (`fleet top`) & Auto-Renew Timer
+# ---------------------------------------------------------------------------
+
+
+def _render_bar(ratio: float, width: int = 10) -> str:
+    r = max(0.0, min(1.0, ratio))
+    filled = int(round(r * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
+
+
+def _format_top_frame(cfg: dict[str, Any], rows: list[dict[str, Any]]) -> str:
+    iface = cfg["mesh"]["interface"]
+    topo = cfg["mesh"].get("topology", DEFAULT_TOPOLOGY)
+    up = sum(1 for r in rows if r.get("reachable"))
+    tot_cpus = sum(r.get("cpus", 0) for r in rows if r.get("reachable"))
+    tot_ram_free = sum(r.get("ram_avail_gb", 0.0) for r in rows if r.get("reachable"))
+    tot_ram_all = sum(r.get("ram_total_gb", 0.0) for r in rows if r.get("reachable"))
+    tot_disk = sum(r.get("disk_free_gb", 0.0) for r in rows if r.get("reachable"))
+    tot_jobs = sum(r.get("jobs_running", 0) for r in rows if r.get("reachable"))
+    now_s = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+    lines = [
+        f"fleet top v{VERSION} | {iface} ({topo}) | {up}/{len(rows)} UP | {tot_cpus} vCPUs | {tot_ram_free:.0f}/{tot_ram_all:.0f} GiB RAM free | {tot_disk:.0f} GiB disk free | {tot_jobs} jobs | {now_s}",
+        f"{'NODE':<11} {'IP':<11} {'PING':<7} {'WG':<5} {'CPU_LOAD':<20} {'RAM_USED':<20} {'DISK':<9} {'DKR':<3} {'JOB':<3} {'TMUX'}",
+        "-" * 108,
+    ]
+    for r in rows:
+        if not r.get("reachable"):
+            lines.append(f"{r['name']:<11} {r['mesh_ip']:<11} {'DOWN':<7} {'-':<5} {'-':<20} {'-':<20} {'-':<9} {'-':<3} {'-':<3} {r.get('error', '')[:24]}")
+            continue
+        if r.get("role") == "client":
+            ping_s = f"{r['mesh_ping_ms']}ms" if r["mesh_ping_ms"] is not None else "n/a"
+            lines.append(f"{r['name']:<11} {r['mesh_ip']:<11} {ping_s:<7} {'nat':<5} {'(client)':<20} {'-':<20} {'-':<9} {'-':<3} {'-':<3} -")
+            continue
+        ping_s = f"{r['mesh_ping_ms']}ms" if r["mesh_ping_ms"] is not None else "n/a"
+        wg_s = f"{r['wg_active_peers']}/{r['wg_peers']}"
+        cpu_ratio = r["load1"] / max(1, r["cpus"])
+        cpu_s = f"{_render_bar(cpu_ratio, 8)} {r['load1']:.1f}/{r['cpus']}"
+        ram_used = max(0.0, r["ram_total_gb"] - r["ram_avail_gb"])
+        ram_ratio = ram_used / max(1.0, r["ram_total_gb"])
+        ram_s = f"{_render_bar(ram_ratio, 8)} {ram_used:.0f}/{r['ram_total_gb']:.0f}G"
+        disk_s = f"{r['disk_free_gb']:.0f}G"
+        tmux_s = ",".join(r.get("tmux_sessions", []))[:18] or "-"
+        lines.append(f"{r['name']:<11} {r['mesh_ip']:<11} {ping_s:<7} {wg_s:<5} {cpu_s:<20} {ram_s:<20} {disk_s:<9} {r['docker_running']:<3} {r.get('jobs_running', 0):<3} {tmux_s}")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_top(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    nodes = resolve_targets(cfg, args.targets or "all", tag=args.tag, role=args.role, zone=args.zone)
+    order = {n["name"]: i for i, n in enumerate(cfg["nodes"])}
+    interval = max(1.0, float(args.interval))
+
+    try:
+        while True:
+            rows: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=min(16, max(1, len(nodes)))) as ex:
+                futs = [ex.submit(probe_node_status, cfg, n, args.timeout) for n in nodes]
+                for f in as_completed(futs):
+                    rows.append(f.result())
+            rows.sort(key=lambda r: order.get(r["name"], 9999))
+            frame = _format_top_frame(cfg, rows)
+            if args.once:
+                sys.stdout.write(frame)
+                return
+            sys.stdout.write("\033[H\033[2J" + frame + f"\nRefreshing every {interval:.0f}s — press Ctrl-C to exit.\n")
+            sys.stdout.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return
+
+
+def cmd_auto_renew(args: argparse.Namespace) -> None:
+    """Install, inspect, or remove a zero-daemon user-level systemd timer to auto-renew CA certs."""
+    unit_dir = HOME / ".config" / "systemd" / "user"
+    svc_path = unit_dir / "fleet-renew.service"
+    tmr_path = unit_dir / "fleet-renew.timer"
+    action = args.renew_action
+
+    if action == "install":
+        cal = str(args.calendar or "weekly").strip()
+        if not re.match(r"^[A-Za-z0-9*:,./\s-]{1,64}$", cal) or "\n" in cal or "\r" in cal:
+            die(f"Invalid systemd OnCalendar schedule: {cal!r}")
+        fleet_bin = shutil.which("fleet") or str(Path(__file__).resolve())
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        svc_content = (
+            "[Unit]\n"
+            "Description=Fleet Mesh OpenSSH CA certificate auto-renewal & peer convergence\n"
+            "After=network-online.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"ExecStart={fleet_bin} sync --via auto\n"
+        )
+        tmr_content = (
+            "[Unit]\n"
+            "Description=Periodic Fleet Mesh OpenSSH CA renewal timer\n\n"
+            "[Timer]\n"
+            f"OnCalendar={cal}\n"
+            "Persistent=true\n"
+            "RandomizedDelaySec=10m\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        )
+        svc_path.write_text(svc_content)
+        tmr_path.write_text(tmr_content)
+        systemd_enabled = False
+        systemd_msg = "systemctl --user not active in this session (unit files written)"
+        if shutil.which("systemctl"):
+            r1 = run_local(["systemctl", "--user", "daemon-reload"], timeout=10)
+            if r1.returncode == 0:
+                r2 = run_local(["systemctl", "--user", "enable", "--now", "fleet-renew.timer"], timeout=10)
+                if r2.returncode == 0:
+                    systemd_enabled = True
+                    systemd_msg = "fleet-renew.timer enabled and active"
+                else:
+                    systemd_msg = (r2.stderr or r2.stdout).strip()[:200]
+            else:
+                systemd_msg = (r1.stderr or r1.stdout).strip()[:200]
+        out = {
+            "installed": True,
+            "calendar": cal,
+            "service_path": str(svc_path),
+            "timer_path": str(tmr_path),
+            "systemd_active": systemd_enabled,
+            "detail": systemd_msg,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"[OK] installed auto-renew timer (OnCalendar={cal}) -> {tmr_path}")
+            print(f"     systemd: {systemd_msg}")
+        return
+
+    if action == "remove":
+        if shutil.which("systemctl"):
+            run_local(["systemctl", "--user", "disable", "--now", "fleet-renew.timer"], timeout=10)
+        removed = []
+        for p in (tmr_path, svc_path):
+            if p.exists():
+                p.unlink()
+                removed.append(str(p))
+        if shutil.which("systemctl"):
+            run_local(["systemctl", "--user", "daemon-reload"], timeout=10)
+        out = {"removed": removed}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"[OK] removed auto-renew timer ({len(removed)} unit file(s))")
+        return
+
+    # status
+    installed = svc_path.is_file() and tmr_path.is_file()
+    cal = ""
+    if tmr_path.is_file():
+        m = re.search(r"^OnCalendar=(.+)$", tmr_path.read_text(), re.M)
+        if m:
+            cal = m.group(1).strip()
+    active_state = "inactive"
+    if installed and shutil.which("systemctl"):
+        p = run_local(["systemctl", "--user", "is-active", "fleet-renew.timer"], timeout=10)
+        active_state = p.stdout.strip() or ("active" if p.returncode == 0 else "inactive")
+    out = {
+        "installed": installed,
+        "calendar": cal,
+        "active_state": active_state,
+        "service_path": str(svc_path),
+        "timer_path": str(tmr_path),
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Auto-Renew Timer: installed={installed} schedule={cal or '-'} state={active_state}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3035,6 +4009,7 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--wg-port", type=int, default=DEFAULT_WG_PORT)
     pi.add_argument("--topology", choices=VALID_TOPOLOGIES, default=DEFAULT_TOPOLOGY)
     pi.add_argument("--cert-ttl", default=DEFAULT_CERT_TTL, help="OpenSSH CA certificate TTL (default: 30d)")
+    pi.add_argument("--strict-worker-isolation", action="store_true", help="Block worker->worker SSH too (controller->workers only)")
     pi.add_argument("--zone", default="default", help="Region/zone label for hybrid topology")
     pi.add_argument("--mesh-ip", help="Explicit controller mesh IP")
     pi.add_argument("--alias", help="Comma-separated extra aliases")
@@ -3079,6 +4054,7 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("-p", "--parallel", action="store_true", default=True)
     pe.add_argument("--serial", action="store_false", dest="parallel")
     pe.add_argument("--stream", action="store_true", help="Stream live prefixed stdout/stderr in real time")
+    pe.add_argument("--env-stdin", action="store_true", help="Read KEY=VALUE secrets from stdin and inject into remote RAM only (zero disk/argv exposure)")
     pe.add_argument("--via", choices=["auto", "mesh", "public"], default="auto")
     pe.add_argument("--timeout", type=int, default=120)
     pe.add_argument("--json", action="store_true")
@@ -3115,6 +4091,30 @@ def build_parser() -> argparse.ArgumentParser:
     pjlg.add_argument("job_id")
     pjlg.add_argument("--tail", type=int, default=100)
     pjlg.set_defaults(func=cmd_job)
+
+    pjw = jsub.add_parser("wait", help="Wait for a detached background job to finish and return its exit code")
+    pjw.add_argument("node")
+    pjw.add_argument("job_id")
+    pjw.add_argument("--poll", type=float, default=2.0, help="Poll interval in seconds (default: 2.0)")
+    pjw.add_argument("--timeout", type=float, default=3600.0, help="Max wait duration in seconds (default: 3600)")
+    pjw.add_argument("--json", action="store_true")
+    pjw.set_defaults(func=cmd_job)
+
+    pjm = jsub.add_parser("map", help="Distribute multiple commands across least-loaded healthy workers")
+    pjm.add_argument("--targets", help="Optional explicit target selector instead of auto-ranked workers")
+    pjm.add_argument("--tag")
+    pjm.add_argument("--role", default=None, help="Role filter (default: 'worker' when auto-ranking; unset when --targets is specified)")
+    pjm.add_argument("--zone")
+    pjm.add_argument("--min-ram-gb", type=float, default=2.0)
+    pjm.add_argument("--min-disk-gb", type=float, default=10.0)
+    pjm.add_argument("--cwd", help="Working directory on target hosts")
+    pjm.add_argument("--prefix", help="Optional job ID prefix")
+    pjm.add_argument("--wait", action="store_true", help="Wait for all mapped jobs to finish and aggregate results")
+    pjm.add_argument("--poll", type=float, default=2.0)
+    pjm.add_argument("--timeout", type=float, default=3600.0)
+    pjm.add_argument("--json", action="store_true")
+    pjm.add_argument("cmd", nargs="*")
+    pjm.set_defaults(func=cmd_job)
 
     pjk = jsub.add_parser("kill", help="Terminate a running background job process group")
     pjk.add_argument("node")
@@ -3153,6 +4153,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--nat", action="store_true", help="Mark node as behind NAT/firewall (routes via relay)")
     pa.add_argument("--zone", default="default", help="Region/zone label for hybrid topology")
     pa.add_argument("--key")
+    pa.add_argument("--ssh-host-key", help="Optional authoritative SSH host public key (pins known_hosts without TOFU)")
     pa.add_argument("--wg-port", type=int, default=DEFAULT_WG_PORT)
     pa.add_argument("--mesh-ip")
     pa.add_argument("--local", action="store_true")
@@ -3186,12 +4187,45 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--json", action="store_true")
     pr.set_defaults(func=cmd_remove)
 
-    pt = sub.add_parser("topology", help="Inspect or switch mesh topology (full | hub-spoke | hybrid)")
+    pt = sub.add_parser("topology", help="Inspect or switch mesh topology (full | hub-spoke | hybrid) and SSH isolation")
     pt.add_argument("action", choices=["show", "set"])
     pt.add_argument("mode", nargs="?", choices=VALID_TOPOLOGIES)
+    pt.add_argument("--strict-worker-isolation", action="store_true", help="Restrict SSH to controller->workers only (block worker->worker)")
+    pt.add_argument("--allow-worker-mesh", action="store_true", help="Allow worker<->worker SSH while still blocking worker->controller")
     pt.add_argument("--no-sync", action="store_true")
     pt.add_argument("--json", action="store_true")
     pt.set_defaults(func=cmd_topology)
+
+    pprov = sub.add_parser("providers", help="List built-in and ~/.fleet/providers/* executable inventory providers")
+    pprov.add_argument("--json", action="store_true")
+    pprov.set_defaults(func=cmd_providers)
+
+    pimp = sub.add_parser("import", help="Sync fleet servers from an inventory provider (json:, csv:, ssh-config, cmd:, or plugin name)")
+    pimp.add_argument("provider", help="Provider spec: plugin name in ~/.fleet/providers/, json:<file>, csv:<file>, ssh-config, or cmd:<cmd>")
+    pimp.add_argument("--dry-run", action="store_true", help="Preview exact add/update/prune diff without modifying fleet or SSHing")
+    pimp.add_argument("--prune", action="store_true", help="Remove non-controller workers no longer present in the provider")
+    pimp.add_argument("--rotate-ca", action="store_true", help="Rotate OpenSSH CA when pruning removed nodes")
+    pimp.add_argument("--prefix", help="Optional short-name prefix for newly added nodes (e.g. 'w' -> w1, w2)")
+    pimp.add_argument("--key", help="Optional bootstrap SSH key for new nodes")
+    pimp.add_argument("--no-sync", action="store_true")
+    pimp.add_argument("--json", action="store_true")
+    pimp.set_defaults(func=cmd_import)
+
+    ptop = sub.add_parser("top", help="Live zero-dependency terminal resource & mesh monitor")
+    ptop.add_argument("targets", nargs="?", default="all")
+    ptop.add_argument("--tag")
+    ptop.add_argument("--role")
+    ptop.add_argument("--zone")
+    ptop.add_argument("--interval", type=float, default=3.0, help="Refresh interval in seconds (default: 3.0)")
+    ptop.add_argument("--timeout", type=int, default=8)
+    ptop.add_argument("--once", action="store_true", help="Render a single snapshot and exit")
+    ptop.set_defaults(func=cmd_top)
+
+    par = sub.add_parser("auto-renew", help="Manage user-level systemd timer for automatic OpenSSH CA cert renewal")
+    par.add_argument("renew_action", choices=["install", "status", "remove"])
+    par.add_argument("--calendar", default="weekly", help="systemd OnCalendar schedule (default: weekly)")
+    par.add_argument("--json", action="store_true")
+    par.set_defaults(func=cmd_auto_renew)
 
     prk = sub.add_parser("rotate-keys", help="Zero-downtime rotation of OpenSSH CA, per-node SSH keys, WG keys, and PSKs")
     prk.add_argument("--ca", action="store_true", help="Rotate OpenSSH User CA & re-sign all node certificates")

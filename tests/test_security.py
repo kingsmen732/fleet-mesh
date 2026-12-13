@@ -92,6 +92,19 @@ class TestInjectionAndTraversalDefense(unittest.TestCase):
         for bad_path in ("/tmp/a\x00b", "/tmp/a\nb", ""):
             with self.assertRaises(ValueError):
                 fleet.validate_safe_path_arg(bad_path)
+        for bad_hk in ("ssh-ed25519 AAAA\n@cert-authority * ssh-ed25519 BBBB", "ssh-dss AAAA", "not-a-key", ""):
+            with self.assertRaises(ValueError):
+                fleet.validate_ssh_pubkey(bad_hk)
+        for bad_env in ("1BAD", "FOO;id", "FOO BAR", "", "a-b"):
+            with self.assertRaises(ValueError):
+                fleet.validate_env_name(bad_env)
+        with self.assertRaises(ValueError):
+            fleet.parse_env_stdin("BAD;CMD=1\n")
+
+    def test_provider_plugin_blocks_path_traversal(self) -> None:
+        for bad_prov in ("../etc/passwd", "/bin/sh", "../../bin/fleet", "a/b"):
+            with self.assertRaises(ValueError, msg=f"Provider {bad_prov!r} must be rejected"):
+                fleet.load_provider_inventory(bad_prov)
 
     def test_atomic_secret_file_mode_0600(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,7 +132,10 @@ class TestOpenSSHCALeastPrivilege(unittest.TestCase):
 
                 fleet.ensure_ca_key()
                 _, node_pub = fleet.ensure_local_node_ssh_key()
-                signed = fleet.sign_node_certificate("worker-1", node_pub, ["ubuntu"], ttl="7d")
+                signed = fleet.sign_node_certificate("worker-1", node_pub, ["fleet-worker"], ttl="7d")
+                fleet.NODE_CERT.write_text(signed["cert"] + "\n")
+                ci = fleet.inspect_certificate(fleet.NODE_CERT)
+                self.assertEqual(ci["principals"], ["fleet-worker"])
                 exts = set(signed["extensions"])
                 self.assertEqual(exts, {"permit-pty"})
                 self.assertNotIn("permit-X11-forwarding", exts)
@@ -130,6 +146,10 @@ class TestOpenSSHCALeastPrivilege(unittest.TestCase):
                 cfg = json.loads(EXAMPLE_JSON.read_text())
                 from_lock = fleet.ca_from_sources(cfg)
                 self.assertEqual(from_lock, "10.77.0.0/16,203.0.113.10")
+                # Role isolation invariant: controller accepts ONLY fleet-controller, NEVER fleet-worker
+                ctrl = cfg["nodes"][0]
+                self.assertEqual(fleet.authorized_ca_principals_for_node(cfg, ctrl), ["fleet-controller"])
+                self.assertNotIn("fleet-worker", fleet.authorized_ca_principals_for_node(cfg, ctrl))
             finally:
                 (fleet.FLEET_DIR, fleet.KEYS_DIR, fleet.CA_DIR, fleet.CA_KEY, fleet.CA_PUB, fleet.CA_SERIAL, fleet.NODE_KEY, fleet.NODE_PUB, fleet.NODE_CERT) = orig
 
@@ -182,6 +202,11 @@ class TestMCPPolicyHardeningAndFramingDoS(unittest.TestCase):
             ("fleet_exec", {"target": "worker-1", "command": "chmod -R 777 /"}),
             ("fleet_exec", {"target": "worker-1", "command": "wipefs -a /dev/sda"}),
             ("fleet_job_start", {"target": "worker-1", "command": "rm -rf /"}),
+            ("fleet_job_map", {"commands": ["echo ok", "rm -rf /"]}),
+            ("fleet_job_map", {"commands": ["cat ~/.fleet/ca/fleet_ca"]}),
+            ("fleet_import", {"provider": "demo", "prune": True}),
+            ("fleet_import", {"provider": "demo", "rotate_ca": True}),
+            ("fleet_import", {"provider": "cmd:cat ~/.fleet/ca/fleet_ca", "dry_run": True}),
             ("fleet_remove", {"name": "worker-1"}),
         ]
         for tool, args in blocked_calls:
@@ -192,6 +217,19 @@ class TestMCPPolicyHardeningAndFramingDoS(unittest.TestCase):
         # Benign developer commands remain allowed
         ok, _ = mcp.check_policy("fleet_exec", {"target": "worker-1", "command": "git status && make -j8 test"})
         self.assertTrue(ok)
+        ok, _ = mcp.check_policy("fleet_job_map", {"commands": ["pytest shard1", "pytest shard2"]})
+        self.assertTrue(ok)
+        ok, _ = mcp.check_policy("fleet_import", {"provider": "demo", "dry_run": True})
+        self.assertTrue(ok)
+
+        # Readonly policy checks for v3.0 tools
+        os.environ["FLEET_MCP_POLICY"] = "readonly"
+        self.assertTrue(mcp.check_policy("fleet_providers", {})[0])
+        self.assertTrue(mcp.check_policy("fleet_job_wait", {"node": "worker-1", "job_id": "j1"})[0])
+        self.assertTrue(mcp.check_policy("fleet_import", {"provider": "demo", "dry_run": True})[0])
+        self.assertFalse(mcp.check_policy("fleet_import", {"provider": "demo", "dry_run": False})[0])
+        self.assertFalse(mcp.check_policy("fleet_import", {"provider": "cmd:id", "dry_run": True})[0])
+        self.assertFalse(mcp.check_policy("fleet_job_map", {"commands": ["echo hi"]})[0])
 
     def test_allowed_nodes_blocks_auto_groups_and_resolves_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,6 +249,16 @@ class TestMCPPolicyHardeningAndFramingDoS(unittest.TestCase):
             for denied_target in ("worker-2", "gpu-us-1", "10.77.0.3", "workers", "all", "@gpu", "zone:us", "auto"):
                 ok, _ = mcp.check_policy("fleet_job_start", {"target": denied_target, "command": "uptime"})
                 self.assertFalse(ok, f"ALLOWED_NODES=worker-1 MUST deny target={denied_target!r}")
+            # fleet_job_map without explicit targets or with disallowed target DENIED; with worker-1 ALLOWED
+            self.assertFalse(mcp.check_policy("fleet_job_map", {"commands": ["uptime"]})[0])
+            self.assertFalse(mcp.check_policy("fleet_job_map", {"targets": "workers", "commands": ["uptime"]})[0])
+            self.assertTrue(mcp.check_policy("fleet_job_map", {"targets": "worker-1", "commands": ["uptime"]})[0])
+            self.assertFalse(mcp.check_policy("fleet_job_wait", {"node": "worker-2", "job_id": "j1"})[0])
+            self.assertTrue(mcp.check_policy("fleet_job_wait", {"node": "worker-1", "job_id": "j1"})[0])
+
+            # FLEET_MCP_DENY_REGEX applies to every command in fleet_job_map
+            os.environ["FLEET_MCP_DENY_REGEX"] = r"DROP\s+TABLE"
+            self.assertFalse(mcp.check_policy("fleet_job_map", {"targets": "worker-1", "commands": ["echo ok", "psql -c 'DROP TABLE x'"]})[0])
 
     def test_mcp_rejects_oversized_content_length_dos(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

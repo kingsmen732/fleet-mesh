@@ -259,19 +259,48 @@ class TestJobsStreamingAndMCP(unittest.TestCase):
             self.assertIn("[local-ctrl] line1", p.stdout)
             self.assertIn("[local-ctrl] line2", p.stdout)
 
-            # 2. Detached job start -> status -> logs
+            # 2. Detached job start -> wait -> logs
             start = subprocess.run([sys.executable, str(FLEET_PATH), "job", "start", "local-ctrl", "--name", "testjob-1", "--json", "--", "echo hello-job && sleep 0.2 && echo done-job"], capture_output=True, text=True, env=env, check=True)
             meta = json.loads(start.stdout)
             self.assertEqual(meta["job_id"], "testjob-1")
-            time.sleep(0.5)
-            st = subprocess.run([sys.executable, str(FLEET_PATH), "job", "status", "local-ctrl", "testjob-1", "--json"], capture_output=True, text=True, env=env, check=True)
-            info = json.loads(st.stdout)
+            wt = subprocess.run([sys.executable, str(FLEET_PATH), "job", "wait", "local-ctrl", "testjob-1", "--poll", "0.2", "--timeout", "10", "--json"], capture_output=True, text=True, env=env, check=True)
+            info = json.loads(wt.stdout)
             self.assertEqual(info["status"], "done")
             self.assertEqual(info["exit_code"], 0)
             logs = subprocess.run([sys.executable, str(FLEET_PATH), "job", "logs", "local-ctrl", "testjob-1"], capture_output=True, text=True, env=env, check=True)
             self.assertIn("done-job", logs.stdout)
 
-            # 3. Detached long-running job -> kill
+            # 3. Job map fan-out with --wait
+            mp = subprocess.run(
+                [sys.executable, str(FLEET_PATH), "job", "map", "--targets", "local-ctrl", "--prefix", "mrun", "--wait", "--poll", "0.2", "--json", "--", "echo shard-1", "echo shard-2"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            mdata = json.loads(mp.stdout)
+            self.assertTrue(mdata["all_ok"])
+            self.assertEqual(len(mdata["jobs"]), 2)
+            self.assertEqual([j["job_id"] for j in mdata["jobs"]], ["mrun-1", "mrun-2"])
+
+            # 4. RAM-only --env-stdin secret injection
+            env_p = subprocess.run(
+                [sys.executable, str(FLEET_PATH), "exec", "local-ctrl", "--env-stdin", "--", 'printf "%s:%s" "$API_KEY" "$MODE"'],
+                input="# comment\nexport API_KEY='s3cr3t-val'\nMODE=prod\n",
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertEqual(env_p.stdout.strip(), "s3cr3t-val:prod")
+
+            # 5. Live dashboard snapshot (`fleet top --once`) & auto-renew unit lifecycle
+            top_p = subprocess.run([sys.executable, str(FLEET_PATH), "top", "--once"], capture_output=True, text=True, env=env, check=True)
+            self.assertIn("fleet top v3.0.0", top_p.stdout)
+            self.assertIn("local-ctrl", top_p.stdout)
+
+            ar_in = subprocess.run([sys.executable, str(FLEET_PATH), "auto-renew", "install", "--calendar", "daily", "--json"], capture_output=True, text=True, env=env, check=True)
+            self.assertTrue(json.loads(ar_in.stdout)["installed"])
+            ar_st = subprocess.run([sys.executable, str(FLEET_PATH), "auto-renew", "status", "--json"], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(json.loads(ar_st.stdout)["calendar"], "daily")
+            ar_rm = subprocess.run([sys.executable, str(FLEET_PATH), "auto-renew", "remove", "--json"], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(len(json.loads(ar_rm.stdout)["removed"]), 2)
+
+            # 6. Detached long-running job -> kill
             long_job = subprocess.run([sys.executable, str(FLEET_PATH), "job", "start", "local-ctrl", "--name", "long-1", "--json", "--", "sleep 30"], capture_output=True, text=True, env=env, check=True)
             self.assertEqual(json.loads(long_job.stdout)["job_id"], "long-1")
             kl = subprocess.run([sys.executable, str(FLEET_PATH), "job", "kill", "local-ctrl", "long-1", "--json"], capture_output=True, text=True, env=env, check=True)
@@ -313,8 +342,8 @@ class TestJobsStreamingAndMCP(unittest.TestCase):
             ]
             for framing in (False, True):
                 resps = self._run_mcp(reqs, env, use_content_length=framing)
-                self.assertEqual(resps[0]["result"]["serverInfo"]["version"], "2.1.0")
-                self.assertEqual(len(resps[1]["result"]["tools"]), 17)
+                self.assertEqual(resps[0]["result"]["serverInfo"]["version"], "3.0.0")
+                self.assertEqual(len(resps[1]["result"]["tools"]), 21)
                 self.assertEqual(len(resps[2]["result"]["resources"]), 2)
                 inv = json.loads(resps[3]["result"]["contents"][0]["text"])
                 self.assertEqual(inv["nodes"][0]["name"], "local-ctrl")
@@ -373,6 +402,107 @@ class TestJobsStreamingAndMCP(unittest.TestCase):
             self.assertTrue((Path(tmp) / ".local/bin/fleet-mcp").is_file())
             self.assertTrue((Path(tmp) / ".gemini/config/mcp_config.json").is_file())
             self.assertTrue((Path(tmp) / ".claude/skills/fleet-mesh").is_symlink())
+
+
+class TestProvidersAndRoleIsolation(unittest.TestCase):
+    def test_role_isolated_principals_and_link_matrix(self) -> None:
+        cfg = json.loads(EXAMPLE_JSON.read_text())
+        ctrl, w1, w2 = cfg["nodes"][0], cfg["nodes"][1], cfg["nodes"][2]
+        self.assertEqual(fleet.cert_principals_for_node(cfg, ctrl), ["fleet-controller"])
+        self.assertEqual(fleet.cert_principals_for_node(cfg, w1), ["fleet-worker"])
+        self.assertEqual(fleet.authorized_ca_principals_for_node(cfg, ctrl), ["fleet-controller"])
+        self.assertEqual(fleet.authorized_ca_principals_for_node(cfg, w1), ["fleet-controller", "fleet-worker"])
+        # Default mode: ctrl->worker OK, worker<->worker OK, worker->ctrl BLOCKED
+        self.assertTrue(fleet.ssh_link_expected(cfg, ctrl, w1))
+        self.assertTrue(fleet.ssh_link_expected(cfg, w1, w2))
+        self.assertFalse(fleet.ssh_link_expected(cfg, w1, ctrl))
+        # Strict worker isolation: worker<->worker ALSO blocked
+        cfg["mesh"]["strict_worker_isolation"] = True
+        self.assertTrue(fleet.ssh_link_expected(cfg, ctrl, w1))
+        self.assertFalse(fleet.ssh_link_expected(cfg, w1, w2))
+        self.assertFalse(fleet.ssh_link_expected(cfg, w1, ctrl))
+
+    def test_authoritative_ssh_host_key_pinning_skips_keyscan(self) -> None:
+        cfg = {
+            "mesh": {"domain": "fleet"},
+            "nodes": [
+                {
+                    "name": "pinned-1",
+                    "hostname": "pinned-1",
+                    "aliases": ["p1"],
+                    "public_ip": "203.0.113.55",
+                    "mesh_ip": "10.77.0.55",
+                    "ssh_port": 2222,
+                    "ssh_host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinnedTestKey00000000000000000000000000001",
+                }
+            ],
+        }
+        kh = fleet.collect_host_keys(cfg)
+        self.assertIn("[203.0.113.55]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinnedTestKey", kh)
+        self.assertIn("[10.77.0.55]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinnedTestKey", kh)
+        self.assertIn("[pinned-1.fleet]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinnedTestKey", kh)
+
+    def test_pluggable_providers_json_csv_ssh_config_and_executable_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            fdir = tpath / ".fleet"
+            pdir = fdir / "providers"
+            pdir.mkdir(parents=True, mode=0o700)
+            (fdir / "fleet.json").write_text(EXAMPLE_JSON.read_text())
+
+            # 1. Executable plugin emitting a noisy preamble line before JSON
+            plugin = pdir / "demo-cloud"
+            plugin.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo 'CLI self-update notice: v9.9 available'\n"
+                "cat <<'JSON'\n"
+                '{"servers":[\n'
+                '  {"name":"controller","host":"203.0.113.10","user":"ubuntu","port":22,"zone":"eu","status":"running"},\n'
+                '  {"name":"worker-1","host":"203.0.113.11","user":"ubuntu","port":22,"zone":"eu-central","tags":["cpu"],"status":"running"},\n'
+                '  {"name":"worker-3","host":"198.51.100.33","user":"ubuntu","port":2222,"zone":"us","tags":["gpu"],"status":"running"},\n'
+                '  {"name":"stopped-box","host":"198.51.100.44","user":"ubuntu","port":22,"status":"stopped"}\n'
+                "]}\n"
+                "JSON\n"
+            )
+            os.chmod(plugin, 0o700)
+
+            env = {**os.environ, "FLEET_DIR": str(fdir), "FLEET_PROVIDERS_DIR": str(pdir), "HOME": tmp}
+
+            # `fleet providers` discovers plugin + built-ins
+            pr = subprocess.run([sys.executable, str(FLEET_PATH), "providers", "--json"], capture_output=True, text=True, env=env, check=True)
+            names = [p["name"] for p in json.loads(pr.stdout)["providers"]]
+            self.assertIn("demo-cloud", names)
+            self.assertIn("json:<file>", names)
+
+            # `fleet import demo-cloud --dry-run --prune --json` computes exact add/update/prune/skip diff
+            imp = subprocess.run(
+                [sys.executable, str(FLEET_PATH), "import", "demo-cloud", "--dry-run", "--prune", "--prefix", "w", "--json"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            diff = json.loads(imp.stdout)
+            self.assertEqual(diff["discovered"], 3)
+            self.assertEqual([a["name"] for a in diff["add"]], ["w1"])
+            self.assertEqual([u["node"] for u in diff["update"]], ["worker-1"])
+            self.assertEqual(diff["prune"], ["worker-2"])  # controller & NAT laptop-1 never pruned!
+            self.assertEqual(len(diff["skipped"]), 1)
+            self.assertEqual(diff["skipped"][0]["name"], "stopped-box")
+
+            # Built-in csv: and ssh-config: providers
+            csv_p = tpath / "servers.csv"
+            csv_p.write_text("name,host,user,port,zone,tags\ncsv-box,192.0.2.50,deploy,2200,ap,edge\n")
+            imp_csv = subprocess.run(
+                [sys.executable, str(FLEET_PATH), "import", f"csv:{csv_p}", "--dry-run", "--json"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertEqual(json.loads(imp_csv.stdout)["add"][0]["name"], "csv-box")
+
+            ssh_p = tpath / "ssh_cfg"
+            ssh_p.write_text("Host *\n    User ignored\n\nHost edge-1\n    HostName 192.0.2.60\n    User ops\n    Port 2222\n")
+            imp_ssh = subprocess.run(
+                [sys.executable, str(FLEET_PATH), "import", f"ssh-config:{ssh_p}", "--dry-run", "--json"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertEqual(json.loads(imp_ssh.stdout)["add"][0]["name"], "edge-1")
 
 
 class TestRepoPrivacyHygiene(unittest.TestCase):

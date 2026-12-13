@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-fleet-mcp v2.0 — Zero-dependency MCP stdio server exposing the scalable
+fleet-mcp v3.0 — Zero-dependency MCP stdio server exposing the scalable
 zero-trust WireGuard + SSH fleet mesh to Claude Code, Codex, Gemini CLI,
 and Antigravity.
 
 Features:
-  - 16 structured JSON tools (inventory, live status, smart pick, parallel exec,
-    async detached jobs, encrypted copy/pull, onboarding/removal, zero-downtime
-    sync, topology management, security audit, and N×N doctor).
+  - 21 structured JSON tools (inventory, live status, smart pick, parallel exec,
+    async detached jobs including wait & map fan-out, pluggable inventory
+    providers & import sync, encrypted copy/pull, onboarding/removal,
+    zero-downtime sync, topology management, security audit, and N×N doctor).
   - 2 live MCP resources (`fleet://inventory`, `fleet://status`).
-  - Built-in policy guardrails (`FLEET_MCP_POLICY=full|safe|readonly`,
+  - Fail-closed policy guardrails (`FLEET_MCP_POLICY=full|safe|readonly`,
     `FLEET_MCP_ALLOWED_NODES`, `FLEET_MCP_DENY_REGEX`).
   - Structured JSONL audit trail (`~/.fleet/mcp-audit.jsonl`, mode `0600`).
   - Supports both newline-delimited JSON and LSP `Content-Length` stdio framing.
@@ -28,7 +29,7 @@ import sys
 import time
 from typing import Any
 
-SERVER_INFO = {"name": "fleet-mesh", "version": "2.1.0"}
+SERVER_INFO = {"name": "fleet-mesh", "version": "3.0.0"}
 VALID_POLICIES = {"full", "safe", "readonly"}
 MAX_MESSAGE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap against OOM / framing DoS
 
@@ -39,9 +40,11 @@ READONLY_TOOLS = {
     "fleet_doctor",
     "fleet_audit",
     "fleet_topology",
+    "fleet_providers",
     "fleet_job_list",
     "fleet_job_status",
     "fleet_job_logs",
+    "fleet_job_wait",
 }
 
 DANGEROUS_CMD_PATTERNS = [
@@ -169,17 +172,36 @@ def check_policy(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
     if policy not in VALID_POLICIES:
         return False, f"Invalid FLEET_MCP_POLICY={policy!r} (valid: full, safe, readonly). Failing closed."
 
-    if policy == "readonly" and tool not in READONLY_TOOLS:
-        return False, f"Policy 'readonly' denies mutating tool '{tool}'."
+    if policy == "readonly":
+        if tool == "fleet_import":
+            prov = str(args.get("provider") or "").strip()
+            if prov.lower().startswith("cmd:"):
+                return False, "Policy 'readonly' denies arbitrary 'cmd:' inventory providers."
+            if not args.get("dry_run") or args.get("prune") or args.get("rotate_ca"):
+                return False, "Policy 'readonly' only permits 'fleet_import' with dry_run=true and no prune/rotate_ca."
+        elif tool not in READONLY_TOOLS:
+            return False, f"Policy 'readonly' denies mutating tool '{tool}'."
 
-    cmd_str = str(args.get("command") or "")
+    cmd_list: list[str] = []
+    if args.get("command"):
+        cmd_list.append(str(args["command"]))
+    if isinstance(args.get("commands"), list):
+        cmd_list.extend(str(c) for c in args["commands"] if c is not None)
+
     if policy == "safe":
         if tool in ("fleet_remove", "fleet_rotate_keys"):
             return False, f"Policy 'safe' denies destructive infrastructure tool '{tool}'."
-        if cmd_str and DANGEROUS_RE.search(cmd_str):
-            return False, "Policy 'safe' blocked a potentially destructive shell command pattern."
-        if cmd_str and SENSITIVE_PATH_RE.search(cmd_str):
-            return False, "Policy 'safe' blocked command referencing sensitive mesh/SSH key material."
+        if tool == "fleet_import":
+            prov = str(args.get("provider") or "").strip()
+            if prov.lower().startswith("cmd:"):
+                return False, "Policy 'safe' denies arbitrary 'cmd:' inventory providers."
+            if args.get("prune") or args.get("rotate_ca"):
+                return False, "Policy 'safe' denies destructive 'fleet_import' with prune or rotate_ca."
+        for cmd_str in cmd_list:
+            if DANGEROUS_RE.search(cmd_str):
+                return False, "Policy 'safe' blocked a potentially destructive shell command pattern."
+            if SENSITIVE_PATH_RE.search(cmd_str):
+                return False, "Policy 'safe' blocked command referencing sensitive mesh/SSH key material."
         for path_key in ("src", "dest", "cwd"):
             pval = str(args.get(path_key) or "")
             if pval and SENSITIVE_PATH_RE.search(pval):
@@ -187,8 +209,9 @@ def check_policy(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
 
     deny_rx = os.environ.get("FLEET_MCP_DENY_REGEX", "").strip()
     if deny_rx:
-        if cmd_str and re.search(deny_rx, cmd_str):
-            return False, "Command blocked by FLEET_MCP_DENY_REGEX policy."
+        for cmd_str in cmd_list:
+            if re.search(deny_rx, cmd_str):
+                return False, "Command blocked by FLEET_MCP_DENY_REGEX policy."
 
     allowed_nodes_raw = os.environ.get("FLEET_MCP_ALLOWED_NODES", "").strip()
     if allowed_nodes_raw:
@@ -197,9 +220,13 @@ def check_policy(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
         allowed = allowed_raw_set | (set(resolved_allowed) if resolved_allowed is not None else set())
 
         target_field = args.get("target") or args.get("node") or args.get("name") if tool in (
-            "fleet_exec", "fleet_job_start", "fleet_job_status", "fleet_job_logs", "fleet_job_kill", "fleet_remove"
+            "fleet_exec", "fleet_job_start", "fleet_job_status", "fleet_job_logs", "fleet_job_wait", "fleet_job_kill", "fleet_remove"
         ) else ""
-        if tool == "fleet_copy" and isinstance(args.get("dest"), str) and ":" in args["dest"]:
+        if tool == "fleet_job_map":
+            target_field = str(args.get("targets") or "").strip()
+            if not target_field:
+                return False, "Explicit 'targets' is required for 'fleet_job_map' when FLEET_MCP_ALLOWED_NODES is active."
+        elif tool == "fleet_copy" and isinstance(args.get("dest"), str) and ":" in args["dest"]:
             target_field = args["dest"].split(":", 1)[0]
         elif tool == "fleet_pull" and isinstance(args.get("src"), str) and ":" in args["src"]:
             target_field = args["src"].split(":", 1)[0]
@@ -349,6 +376,42 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "fleet_job_wait",
+        "description": "Block until a detached background fleet job completes and return its final status, exit code, and log tail.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node": {"type": "string"},
+                "job_id": {"type": "string"},
+                "poll": {"type": "number", "description": "Polling interval in seconds (default: 2.0)"},
+                "timeout": {"type": "integer", "description": "Max wait seconds (default: 600)"},
+            },
+            "required": ["node", "job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_job_map",
+        "description": "Distribute a list of shell commands across least-loaded healthy workers (round-robin), optionally waiting for all to complete.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commands": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Shell commands to distribute"},
+                "targets": {"type": "string", "description": "Optional explicit target selector instead of auto-ranked workers"},
+                "tag": {"type": "string"},
+                "role": {"type": "string", "description": "Role filter when auto-ranking (default: worker)"},
+                "zone": {"type": "string"},
+                "cwd": {"type": "string"},
+                "prefix": {"type": "string"},
+                "wait": {"type": "boolean", "description": "Wait for all mapped jobs to finish (default: false)"},
+                "poll": {"type": "number"},
+                "timeout": {"type": "integer", "description": "Max wait seconds when wait=true (default: 600)"},
+            },
+            "required": ["commands"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "fleet_job_kill",
         "description": "Terminate a running background fleet job process group.",
         "inputSchema": {
@@ -451,6 +514,32 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_providers",
+        "description": "List built-in inventory providers (json:, csv:, ssh-config, cmd:) and installed ~/.fleet/providers/* plugins.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fleet_import",
+        "description": "Sync fleet servers from an inventory provider plugin (or json:, csv:, ssh-config) with optional dry-run preview and prune.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {"type": "string", "description": "Plugin name in ~/.fleet/providers/ or built-in spec (json:<file>, csv:<file>, ssh-config)"},
+                "dry_run": {"type": "boolean", "description": "Preview add/update/prune diff without modifying fleet or SSHing (default: false)"},
+                "prune": {"type": "boolean", "description": "Remove workers missing from provider (default: false)"},
+                "rotate_ca": {"type": "boolean", "description": "Rotate OpenSSH CA when pruning (default: false)"},
+                "prefix": {"type": "string", "description": "Optional short-name prefix for newly added nodes (e.g. 'w')"},
+                "no_sync": {"type": "boolean", "description": "Skip running fleet sync after updating inventory"},
+            },
+            "required": ["provider"],
             "additionalProperties": False,
         },
     },
@@ -560,6 +649,39 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
             cmd += ["--tail", str(int(args["tail"]))]
         return run_fleet(cmd, timeout=30)
 
+    if name == "fleet_job_wait":
+        timeout = int(args.get("timeout") or 600)
+        cmd = ["job", "wait", str(args["node"]), str(args["job_id"]), "--timeout", str(timeout), "--json"]
+        if args.get("poll") is not None:
+            cmd += ["--poll", str(float(args["poll"]))]
+        return run_fleet(cmd, timeout=timeout + 20)
+
+    if name == "fleet_job_map":
+        cmds = args.get("commands") or []
+        if not isinstance(cmds, list) or not cmds:
+            return False, "fleet_job_map requires a non-empty 'commands' array."
+        timeout = int(args.get("timeout") or 600)
+        cmd = ["job", "map", "--json"]
+        if args.get("targets"):
+            cmd += ["--targets", str(args["targets"])]
+        if args.get("tag"):
+            cmd += ["--tag", str(args["tag"])]
+        if args.get("role") is not None:
+            cmd += ["--role", str(args["role"])]
+        if args.get("zone"):
+            cmd += ["--zone", str(args["zone"])]
+        if args.get("cwd"):
+            cmd += ["--cwd", str(args["cwd"])]
+        if args.get("prefix"):
+            cmd += ["--prefix", str(args["prefix"])]
+        if args.get("wait"):
+            cmd += ["--wait", "--timeout", str(timeout)]
+            if args.get("poll") is not None:
+                cmd += ["--poll", str(float(args["poll"]))]
+        cmd.append("--")
+        cmd.extend(str(c) for c in cmds)
+        return run_fleet(cmd, timeout=(timeout + 30) if args.get("wait") else 60)
+
     if name == "fleet_job_kill":
         cmd = ["job", "kill", str(args["node"]), str(args["job_id"]), "--json"]
         if args.get("signal"):
@@ -614,6 +736,23 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
 
     if name == "fleet_audit":
         return run_fleet(["audit", "--json"], timeout=30)
+
+    if name == "fleet_providers":
+        return run_fleet(["providers", "--json"], timeout=30)
+
+    if name == "fleet_import":
+        cmd = ["import", str(args["provider"]), "--json"]
+        if args.get("dry_run"):
+            cmd.append("--dry-run")
+        if args.get("prune"):
+            cmd.append("--prune")
+        if args.get("rotate_ca"):
+            cmd.append("--rotate-ca")
+        if args.get("prefix"):
+            cmd += ["--prefix", str(args["prefix"])]
+        if args.get("no_sync"):
+            cmd.append("--no-sync")
+        return run_fleet(cmd, timeout=300)
 
     if name == "fleet_doctor":
         return run_fleet(["doctor", "--json"], timeout=90)

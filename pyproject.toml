@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fleet-mesh"
+version = "3.0.0"
+description = "Zero-dependency zero-trust WireGuard + role-isolated OpenSSH CA mesh and MCP server for humans and AI coding agents"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["wireguard", "openssh", "mcp", "mesh", "zero-trust", "ssh", "cluster", "devops"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Networking",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/kingsmen732/fleet-mesh"
+Repository = "https://github.com/kingsmen732/fleet-mesh"
+Issues = "https://github.com/kingsmen732/fleet-mesh/issues"
+
+[tool.setuptools]
+py-modules = []
+script-files = ["bin/fleet", "bin/fleet-mcp"]
